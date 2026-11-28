@@ -12,8 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"airouter/internal/codexgrant"
 	"airouter/internal/domain"
 	"airouter/internal/proxy/grokbuild"
+	"airouter/internal/proxy/ir"
+	"airouter/internal/proxy/responses"
 	"airouter/internal/proxy/thinking"
 	"airouter/internal/xaigrant"
 )
@@ -267,6 +270,7 @@ type responsesReplayAttempt struct {
 	nativeTerminalConflict bool
 	nativeFinal            map[int]stagedResponsesIdentity
 	irTerminal             bool
+	irTerminalDigest       [32]byte
 	committed              bool
 }
 
@@ -422,9 +426,26 @@ func responsesReplayProfile(t domain.ComboTarget) bool {
 		return grokbuild.Involved(t.Provider) && t.Provider.Method() == domain.AuthOAuth
 	case domain.ProtocolOpenAIResponses:
 		return xaigrant.Official(t.Provider) && xaigrant.IsWireModel(responsesReplayRouteModel(t.UpstreamModel))
+	case domain.ProtocolOpenAICodex:
+		return responsesReplayCodexProfile(t.Provider)
 	default:
 		return false
 	}
+}
+
+// responsesReplayCodexProfile admits only the official Codex OAuth recipe on
+// the fixed ChatGPT Codex endpoint. Account and generation completeness are
+// separate binding checks so a legacy grant can still project readable state.
+func responsesReplayCodexProfile(provider *domain.Provider) bool {
+	if provider == nil || provider.Archived ||
+		provider.Protocol != domain.ProtocolOpenAICodex ||
+		provider.Method() != domain.AuthOAuth {
+		return false
+	}
+	if _, ok := codexgrant.NormalizeEndpoint(provider.BaseURL); !ok {
+		return false
+	}
+	return codexgrant.IsGrant(provider.OAuthCreds)
 }
 
 func responsesReplayProfiles(targets []domain.ComboTarget) bool {
@@ -477,6 +498,24 @@ func responsesReplayPartialBindingFor(provider *domain.Provider, scope string, c
 			Endpoint:   endpoint + "/responses",
 			RouteModel: routeModel, WireModel: wireModel,
 		}, true
+	case domain.ProtocolOpenAICodex:
+		// Missing account or generation cannot prove ownership. The attempt
+		// projects readable history and never enrolls until the OAuth resolver
+		// has established a complete binding.
+		if !responsesReplayCodexProfile(provider) {
+			return responsesReplayBinding{}, false
+		}
+		endpoint, ok := codexgrant.NormalizeEndpoint(provider.BaseURL)
+		if !ok {
+			return responsesReplayBinding{}, false
+		}
+		return responsesReplayBinding{
+			Scope: scope, ComboID: comboID, Protocol: provider.Protocol, ProviderID: provider.ID,
+			Generation: strings.TrimSpace(creds.CodexGrantGeneration),
+			Account:    strings.TrimSpace(creds.AccountID),
+			Endpoint:   endpoint + "/responses",
+			RouteModel: routeModel, WireModel: wireModel,
+		}, true
 	default:
 		return responsesReplayBinding{}, false
 	}
@@ -495,6 +534,11 @@ func responsesReplayBindingFor(provider *domain.Provider, scope string, comboID 
 		}
 		return bind, true
 	case domain.ProtocolOpenAIResponses:
+		if bind.Generation == "" || bind.Account == "" || strings.TrimSpace(creds.AccessToken) == "" {
+			return responsesReplayBinding{}, false
+		}
+		return bind, true
+	case domain.ProtocolOpenAICodex:
 		if bind.Generation == "" || bind.Account == "" || strings.TrimSpace(creds.AccessToken) == "" {
 			return responsesReplayBinding{}, false
 		}
@@ -616,6 +660,12 @@ func responsesReplayPartialProviderMatches(provider *domain.Provider, bind respo
 		}
 		endpoint, ok := xaigrant.NormalizeEndpoint(provider.BaseURL)
 		return ok && endpoint+"/responses" == bind.Endpoint && xaigrant.IsStandardResponsesURL(requestURL)
+	case domain.ProtocolOpenAICodex:
+		if !responsesReplayCodexProfile(provider) {
+			return false
+		}
+		endpoint, ok := codexgrant.NormalizeEndpoint(provider.BaseURL)
+		return ok && endpoint+"/responses" == bind.Endpoint && codexgrant.IsStandardResponsesURL(requestURL)
 	default:
 		return false
 	}
@@ -645,6 +695,16 @@ func responsesReplayProviderMatches(provider *domain.Provider, bind responsesRep
 		}
 		endpoint, ok := xaigrant.NormalizeEndpoint(provider.BaseURL)
 		return ok && endpoint+"/responses" == bind.Endpoint && xaigrant.IsStandardResponsesURL(requestURL)
+	case domain.ProtocolOpenAICodex:
+		if provider.Protocol != domain.ProtocolOpenAICodex || !codexgrant.Eligible(provider) {
+			return false
+		}
+		if strings.TrimSpace(creds.CodexGrantGeneration) != bind.Generation ||
+			strings.TrimSpace(creds.AccountID) != bind.Account {
+			return false
+		}
+		endpoint, ok := codexgrant.NormalizeEndpoint(provider.BaseURL)
+		return ok && endpoint+"/responses" == bind.Endpoint && codexgrant.IsStandardResponsesURL(requestURL)
 	default:
 		return false
 	}
@@ -659,4 +719,21 @@ func responsesReplayNoRedirect(base *http.Client) *http.Client {
 		return errResponsesReplayUnavailable
 	}
 	return &clone
+}
+
+// responsesReplayWireModelFor returns the model the final upstream body will
+// carry. Codex strips a recognized hyphen effort suffix unless explicit
+// thinking makes the finalizer write the prepared model verbatim.
+func responsesReplayWireModelFor(req *ir.Request, backend codec, provider *domain.Provider) string {
+	if req == nil {
+		return ""
+	}
+	model := strings.TrimSpace(req.Model)
+	if backend.id != codexCodec.id || provider == nil {
+		return model
+	}
+	if provider.Reasoning() == domain.ReasoningNone || thinking.FromIR(req.Thinking) != nil {
+		return model
+	}
+	return responses.CodexWireModel(model)
 }

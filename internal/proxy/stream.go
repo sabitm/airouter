@@ -356,7 +356,7 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 	applyUpstreamModel(req, upstreamModel)
 	req.Model = applyClaudeCodeTargetModel(ctx, provider, req.Model)
 	provider = p.ensureXAIChatProviderForModel(ctx, provider, req.Model)
-	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, req.Model)
+	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, responsesReplayWireModelFor(req, backend, provider))
 	if replayErr != nil {
 		return responsesReplayUnavailableResult()
 	}
@@ -472,7 +472,13 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 	}
 	switch {
 	case codexReconcile:
-		decode = responses.DecodeStreamCodexReconciled
+		if replay != nil {
+			decode = func(r io.Reader, emit func(ir.StreamEvent) error) error {
+				return responses.DecodeStreamCodexReconciledTerminal(r, emit, replay.observeCodexTerminal)
+			}
+		} else {
+			decode = responses.DecodeStreamCodexReconciled
+		}
 	case grokReconcile:
 		if replay != nil {
 			decode = func(r io.Reader, emit func(ir.StreamEvent) error) error {

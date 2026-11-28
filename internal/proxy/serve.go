@@ -964,7 +964,7 @@ func (p *Proxy) serveTranslated(w http.ResponseWriter, ctx context.Context, res 
 	applyUpstreamModel(req, upstreamModel)
 	req.Model = applyClaudeCodeTargetModel(ctx, provider, req.Model)
 	provider = p.ensureXAIChatProviderForModel(ctx, provider, req.Model)
-	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, req.Model)
+	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, responsesReplayWireModelFor(req, backend, provider))
 	if replayErr != nil {
 		return responsesReplayUnavailableResult()
 	}
@@ -1138,7 +1138,8 @@ func (p *Proxy) serveStreamOnlyUnary(w http.ResponseWriter, ctx context.Context,
 	}
 	replay := responsesReplayAttemptFrom(ctx)
 	if replay != nil {
-		if backend.id == grokBuildCodec.id {
+		switch backend.id {
+		case grokBuildCodec.id:
 			// Native replay needs the reconciled decoder and a real terminal
 			// signal; the synthesized EOF EventFinish is not completion.
 			collectBackend.decodeStream = func(r io.Reader, emit func(ir.StreamEvent) error) error {
@@ -1147,7 +1148,17 @@ func (p *Proxy) serveStreamOnlyUnary(w http.ResponseWriter, ctx context.Context,
 					return emit(ev)
 				}, replay.noteIRCompletion)
 			}
-		} else {
+		case codexCodec.id:
+			// Codex may publish the authoritative cipher in the terminal output.
+			// Collect through the same reconciled decoder and require a real
+			// terminal before the collected unary response can enroll state.
+			collectBackend.decodeStream = func(r io.Reader, emit func(ir.StreamEvent) error) error {
+				return responses.DecodeStreamCodexReconciledTerminal(r, func(ev ir.StreamEvent) error {
+					replay.observeIRStream(ev)
+					return emit(ev)
+				}, replay.observeCodexTerminal)
+			}
+		default:
 			inner := collectBackend.decodeStream
 			collectBackend.decodeStream = func(r io.Reader, emit func(ir.StreamEvent) error) error {
 				return inner(r, func(ev ir.StreamEvent) error {

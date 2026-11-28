@@ -296,7 +296,30 @@ func DecodeStreamAwaitingItemIDReconciledTerminal(r io.Reader, emit func(ir.Stre
 // withheld until the terminal pass. Provisional bytes on output_item.added are
 // never promoted. Every other decode path is unchanged.
 func DecodeStreamCodexReconciled(r io.Reader, emit func(ir.StreamEvent) error) error {
-	return decodeStreamBoundedParts(r, emit, maxRetainedToolArgBytes, maxTrackedToolCalls, maxRetainedTextBytes, maxTrackedTextItems, maxTrackedTextParts, maxPendingTextBytes, maxPendingTextEvents, maxRetainedReasoningBytes, maxTrackedReasoningItems, maxTrackedReasoningParts, decodePolicy{reconcileReasoning: true, openAddedReasoning: true})
+	return DecodeStreamCodexReconciledTerminal(r, emit, nil)
+}
+
+// DecodeStreamCodexReconciledTerminal also observes terminal frames for replay.
+// The observer receives the frame and whether the decoder could parse it. It
+// cannot change client output or treat a synthesized finish as proof.
+func DecodeStreamCodexReconciledTerminal(r io.Reader, emit func(ir.StreamEvent) error, observeTerminal func(sse.Event, bool)) error {
+	return decodeStreamBoundedParts(r, emit, maxRetainedToolArgBytes, maxTrackedToolCalls, maxRetainedTextBytes, maxTrackedTextItems, maxTrackedTextParts, maxPendingTextBytes, maxPendingTextEvents, maxRetainedReasoningBytes, maxTrackedReasoningItems, maxTrackedReasoningParts, decodePolicy{reconcileReasoning: true, openAddedReasoning: true, onTerminalFrame: observeTerminal})
+}
+
+func isReplayTerminalFrame(name string) bool {
+	switch name {
+	case "response.completed", "response.incomplete", "response.failed", "response.canceled", "response.cancelled", "error":
+		return true
+	}
+	return false
+}
+
+func isRejectedReplayStatus(status string) bool {
+	switch status {
+	case "failed", "canceled", "cancelled":
+		return true
+	}
+	return false
 }
 
 // DecodeStreamCodexReconciledObserved is the Codex Chat-bridge decode.
@@ -414,6 +437,9 @@ type decodePolicy struct {
 	// onTerminal reports the status of an accepted completion or incomplete
 	// frame. It is nil on every path that does not need authoritative delivery.
 	onTerminal func(string)
+	// onTerminalFrame observes real terminal frames, including invalid ones
+	// the normal decoder tolerates. It is only used for Codex native replay.
+	onTerminalFrame func(sse.Event, bool)
 }
 
 // decodeStreamBoundedParts adds the content-part budget so tests can inject a
@@ -478,10 +504,19 @@ func decodeStreamBoundedParts(r io.Reader, emit func(ir.StreamEvent) error, maxA
 			return err
 		}
 		if len(ev.Data) == 0 {
+			if policy.onTerminalFrame != nil && isReplayTerminalFrame(ev.Name) {
+				policy.onTerminalFrame(ev, false)
+			}
 			continue
 		}
 		var env streamEnvelope
-		if json.Unmarshal(ev.Data, &env) != nil {
+		decodeErr := json.Unmarshal(ev.Data, &env)
+		if observeTerminal := policy.onTerminalFrame; observeTerminal != nil &&
+			(isReplayTerminalFrame(ev.Name) || isReplayTerminalFrame(env.Type) ||
+				env.Response != nil && isRejectedReplayStatus(env.Response.Status)) {
+			observeTerminal(ev, decodeErr == nil)
+		}
+		if decodeErr != nil {
 			// Unknown or unrelated malformed events keep their tolerated skip.
 			// A recognized reasoning-bearing event with a malformed supported
 			// field is a protocol failure, not a silent drop of opaque state.

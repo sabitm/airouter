@@ -21,7 +21,9 @@ type responsesReplayInput struct {
 	unsafe string
 }
 
-// inspectResponsesReplayRequest accepts only an authenticated, explicit
+const responsesReplayUnsafeOpaque = "non-reasoning encrypted Responses state is not supported"
+
+// inspectResponsesReplayRequest accepts only a scoped, explicit
 // store:false, inline stateless Responses request. A valid but unsupported
 // feature returns no request and no error so the old policy still applies.
 // Case-variant wire fields return an unsafe message because the scoped
@@ -76,6 +78,16 @@ func inspectResponsesReplayRequest(body []byte, scope string, comboID int64) (*r
 			}
 		}
 	}
+	if raw, ok := root["include"]; ok {
+		var includes []json.RawMessage
+		if json.Unmarshal(raw, &includes) == nil {
+			for _, value := range includes {
+				if field, _, err := replayRawString(value); err == nil && strings.EqualFold(field, "output.encrypted_content") {
+					return nil, responsesReplayUnsafeOpaque
+				}
+			}
+		}
+	}
 	input, ok := root["input"]
 	if !ok || jsonNullish(input) {
 		return &responsesReplayRequest{scope: scope, comboID: comboID}, ""
@@ -126,9 +138,19 @@ func inspectResponsesReplayRequest(body []byte, scope string, comboID int64) (*r
 					return nil, "input item id must be a string"
 				}
 			}
+			// Newer Codex payloads can carry encryption on messages, function
+			// calls, or nested tool output. The IR does not model those fields,
+			// so admitting the item would silently drop opaque state.
+			if hasOpaqueCipherField(rawItem, false) {
+				return nil, responsesReplayUnsafeOpaque
+			}
 		case "reasoning":
 			if err := validateReplayReasoningMembers(members); err != nil {
 				return nil, err.Error()
+			}
+			// A reasoning item owns only its top-level encrypted_content.
+			if hasOpaqueCipherField(rawItem, true) {
+				return nil, responsesReplayUnsafeOpaque
 			}
 		default:
 			return nil, ""
@@ -139,7 +161,7 @@ func inspectResponsesReplayRequest(body []byte, scope string, comboID int64) (*r
 
 var (
 	responsesReplayRootFields = []string{
-		"store", "input", "tools", "previous_response_id", "conversation",
+		"store", "input", "tools", "include", "previous_response_id", "conversation",
 		"background", "context_management",
 	}
 	responsesReplayItemFields = []string{
@@ -249,6 +271,43 @@ func replayRawString(raw json.RawMessage) (string, bool, error) {
 		return "", false, errors.New("not a string")
 	}
 	return s, true, nil
+}
+
+// hasOpaqueCipherField detects the known encrypted aliases that the IR drops.
+// allowRootEncryptedContent exempts only the reasoning item's own supported
+// field; every nested occurrence and encrypted_function_args stay unsafe.
+func hasOpaqueCipherField(raw json.RawMessage, allowRootEncryptedContent bool) bool {
+	// The input has already passed JSON validation. Walk its bounded nesting
+	// once; decoding a RawMessage subtree at each level would copy it repeatedly.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var scan func(bool) bool
+	scan = func(root bool) bool {
+		tok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			return false
+		}
+		for dec.More() {
+			if delim == '{' {
+				tok, err := dec.Token()
+				key, ok := tok.(string)
+				if err != nil || !ok || strings.EqualFold(key, "encrypted_function_args") ||
+					(strings.EqualFold(key, "encrypted_content") && !(root && allowRootEncryptedContent)) {
+					return true
+				}
+			}
+			if scan(false) {
+				return true
+			}
+		}
+		_, err = dec.Token()
+		return err != nil
+	}
+	return scan(true)
 }
 
 func validateReplayReasoningMembers(members map[string]json.RawMessage) error {

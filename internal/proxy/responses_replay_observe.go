@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 
 	"airouter/internal/proxy/ir"
@@ -48,6 +49,66 @@ func (a *responsesReplayAttempt) noteIRCompletion(status string) {
 	a.mu.Lock()
 	a.irTerminal = ok
 	a.mu.Unlock()
+}
+
+// observeCodexTerminal checks raw terminal snapshots independently of the IR
+// events that stage delivered items. A late cancellation or empty second
+// snapshot can pass through the decoder without changing the delivered IR.
+func (a *responsesReplayAttempt) observeCodexTerminal(ev sse.Event, decoded bool) {
+	if a == nil || !a.sourceBound {
+		return
+	}
+	var env struct {
+		Type     string `json:"type"`
+		Response *struct {
+			ID     string            `json:"id"`
+			Status string            `json:"status"`
+			Output []json.RawMessage `json:"output"`
+		} `json:"response"`
+	}
+	if !decoded || json.Unmarshal(ev.Data, &env) != nil || env.Response == nil ||
+		(ev.Name != "" && ev.Name != "message" && ev.Name != env.Type) {
+		a.rejectNativeTerminal()
+		return
+	}
+	var status string
+	switch env.Type {
+	case "response.completed":
+		status = "completed"
+	case "response.incomplete":
+		status = "incomplete"
+	default:
+		a.rejectNativeTerminal()
+		return
+	}
+	if (env.Response.Status != "" && env.Response.Status != status) || len(env.Response.Output) > responsesReplayMaxObserved {
+		a.rejectNativeTerminal()
+		return
+	}
+	h := sha256.New()
+	writeReplayString(h, status)
+	writeReplayString(h, env.Response.ID)
+	for _, raw := range env.Response.Output {
+		kind, id, cipher, ok := nativeOutputIdentity(raw)
+		if !ok {
+			// Count untracked slots so removing one cannot hide an order change.
+			_, _ = h.Write([]byte{0})
+			continue
+		}
+		_, _ = h.Write([]byte{1})
+		_, digest, _, _ := a.identity(kind, id, cipher)
+		_, _ = h.Write(digest[:])
+	}
+	var digest [32]byte
+	h.Sum(digest[:0])
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.irTerminal && a.irTerminalDigest != digest {
+		a.nativeTerminalConflict = true
+		return
+	}
+	a.irTerminal = true
+	a.irTerminalDigest = digest
 }
 
 func (a *responsesReplayAttempt) completedIR() bool {
