@@ -59,10 +59,24 @@ func (p *Proxy) streamPassthrough(w http.ResponseWriter, ctx context.Context, re
 			return terminal(http.StatusBadRequest, "invalid JSON body", "invalid_request_error")
 		}
 	}
+	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, reqModelFromBody(rewritten))
+	if replayErr != nil {
+		return responsesReplayUnavailableResult()
+	}
+	if scoped {
+		rewritten, _, err = projectResponsesReplayNative(rewritten, replay)
+		if err != nil {
+			return responsesReplayProjectionError()
+		}
+		ctx = withResponsesReplayAttempt(ctx, replay)
+	}
 	resp, err := p.forwardStream(ctx, provider, ingress.upstreamPath, rewritten, clientHeaders, ingress.streamAccept)
 	if err != nil {
 		if resp != nil {
 			resp.Body.Close()
+		}
+		if ar, ok := mapResponsesReplayErr(err); ok {
+			return ar
 		}
 		if ar, ok := mapChatReplayErr(err); ok {
 			return ar
@@ -85,6 +99,7 @@ func (p *Proxy) streamPassthrough(w http.ResponseWriter, ctx context.Context, re
 	var pending []sse.Event
 	pendingBytes := 0
 	reader := sse.NewReader(resp.Body)
+	replayTerminalWritten := false
 
 	commit := func() attemptResult {
 		if committedOut {
@@ -117,6 +132,12 @@ func (p *Proxy) streamPassthrough(w http.ResponseWriter, ctx context.Context, re
 			if !committedOut {
 				return retryable(http.StatusBadGateway, "upstream returned an empty stream", "api_error")
 			}
+			if replay != nil && replayTerminalWritten {
+				// The native stream reached a clean end after a written terminal.
+				// A later failure frame, read error, or cancellation never reaches
+				// this path and therefore cannot enroll.
+				replay.commitDelivered(ctx)
+			}
 			return committed()
 		}
 		if err != nil {
@@ -143,7 +164,14 @@ func (p *Proxy) streamPassthrough(w http.ResponseWriter, ctx context.Context, re
 			return committedFailure(http.StatusOK, readFail, readFail)
 		}
 
+		terminalEvidence := false
+		if replay != nil {
+			terminalEvidence = replay.observeNativeSSE(ev)
+		}
 		class, fail := classifyPassthroughEvent(ingress.id, ev)
+		if replay != nil && class == passTerminal && !terminalEvidence {
+			replay.rejectNativeTerminal()
+		}
 		if !committedOut {
 			switch class {
 			case passLifecycle:
@@ -184,6 +212,12 @@ func (p *Proxy) streamPassthrough(w http.ResponseWriter, ctx context.Context, re
 		sniffStreamUsage(ev.Data, res, ingress.id)
 		if err := sw.WriteEvent(ev.Name, ev.Data); err != nil {
 			return committed() // client disconnected
+		}
+		if replay != nil && terminalEvidence && class == passTerminal {
+			// Stage only. Publication waits for the existing clean EOF path so a
+			// later failure frame, contradictory terminal, read error, or
+			// cancellation cannot leave a trusted record.
+			replayTerminalWritten = true
 		}
 	}
 }
@@ -322,6 +356,15 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 	applyUpstreamModel(req, upstreamModel)
 	req.Model = applyClaudeCodeTargetModel(ctx, provider, req.Model)
 	provider = p.ensureXAIChatProviderForModel(ctx, provider, req.Model)
+	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, req.Model)
+	if replayErr != nil {
+		return responsesReplayUnavailableResult()
+	}
+	if scoped {
+		if _, err := projectResponsesReplayIR(req, replay); err != nil {
+			return responsesReplayProjectionError()
+		}
+	}
 	req.Stream = true
 
 	upstreamBody, err := backend.encodeRequest(req)
@@ -351,6 +394,12 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 		}
 		return terminal(http.StatusBadRequest, err.Error(), "invalid_request_error")
 	}
+	if scoped {
+		if reqModelFromBody(upstreamBody) != replay.bind.WireModel {
+			return responsesReplayUnavailableResult()
+		}
+		ctx = withResponsesReplayAttempt(ctx, replay)
+	}
 	ctx = p.xaiChatAttemptContext(ctx, provider, upstreamModel, upstreamBody)
 	var writeFrame func([]byte) error
 	closeWrite := func() {}
@@ -364,6 +413,9 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 	if err != nil {
 		if resp != nil {
 			resp.Body.Close()
+		}
+		if ar, ok := mapResponsesReplayErr(err); ok {
+			return ar
 		}
 		if ar, ok := mapChatReplayErr(err); ok {
 			return ar
@@ -422,7 +474,13 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 	case codexReconcile:
 		decode = responses.DecodeStreamCodexReconciled
 	case grokReconcile:
-		decode = responses.DecodeStreamAwaitingItemIDReconciled
+		if replay != nil {
+			decode = func(r io.Reader, emit func(ir.StreamEvent) error) error {
+				return responses.DecodeStreamAwaitingItemIDReconciledTerminal(r, emit, replay.noteIRCompletion)
+			}
+		} else {
+			decode = responses.DecodeStreamAwaitingItemIDReconciled
+		}
 	case order != nil && backend.id == codexCodec.id:
 		// Chat observation uses the Codex reconcile policy without the Grok
 		// tool-id wait and without the Responses encoder lifecycle hold.
@@ -498,11 +556,20 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 				outTok = ev.OutputTokens
 			}
 		}
-		err := sink.handle(ev)
+		if replay != nil {
+			replay.observeIRStream(ev)
+		}
+		if err := sink.handle(ev); err != nil {
+			return err
+		}
+		if replay != nil && ev.Kind == ir.EventFinish && replay.completedIR() {
+			// Publication follows successful delivery of the terminal frame.
+			replay.commitDelivered(ctx)
+		}
 		if sink.committed {
 			publishUsage()
 		}
-		return err
+		return nil
 	}
 	err = decode(resp.Body, emit)
 	if err != nil {

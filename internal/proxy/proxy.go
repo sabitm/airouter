@@ -409,6 +409,10 @@ type Proxy struct {
 	// Paid and probe resolution does not use it.
 	opencodeSessions *opencode.SessionMap
 
+	// responsesReplay is the process-local, bounded digest registry for native
+	// Responses reasoning provenance. It never stores prompt or ciphertext bytes.
+	responsesReplay *responsesReplayRegistry
+
 	// qoderQueuePolicy overrides Qoder queue-recovery timing for tests. The
 	// zero value uses production defaults (see qoderQueueDefaults). Read-only
 	// while requests run; tests set it before serving.
@@ -481,6 +485,7 @@ func NewWithDeps(s *store.Store, logger *slog.Logger, oauthSvc *oauth.Service, c
 		bo:               map[int64]*backoffState{},
 		opencodeNonce:    nonce,
 		opencodeSessions: opencode.NewSessionMap(opencode.SessionMapCapacity),
+		responsesReplay:  newResponsesReplayRegistry(),
 	}
 }
 

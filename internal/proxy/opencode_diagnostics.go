@@ -40,6 +40,9 @@ func (p *Proxy) doUpstreamRequest(req *http.Request, provider *domain.Provider, 
 	if req != nil && (xaiReplayGuardFrom(req.Context()) != nil || xaiChatTransportProtected(req.Context())) {
 		client = xaiClientNoRedirect(client)
 	}
+	if req != nil && responsesReplayAttemptFrom(req.Context()) != nil {
+		client = responsesReplayNoRedirect(client)
+	}
 	if p.logger == nil || !p.logger.Enabled(req.Context(), observability.LevelTrace) ||
 		provider == nil || provider.Protocol != domain.ProtocolOpencode ||
 		!opencode.IsOfficialFreeTierURL(req.URL.String()) ||

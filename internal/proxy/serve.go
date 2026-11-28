@@ -389,6 +389,13 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 			return
 		}
 	}
+	var replayInput *responsesReplayInput
+	if ingress.id == responsesCodec.id {
+		req, unsafe := inspectResponsesReplayRequest(body, auth.Scope, combo.ID)
+		if req != nil || unsafe != "" {
+			replayInput = &responsesReplayInput{req: req, unsafe: unsafe}
+		}
+	}
 
 	var chatDecision grokbuild.ChatDecision
 	var chatPortable []byte
@@ -410,7 +417,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 		}
 	}
 
-	candidates, filterReason := p.orderTargets(r.Context(), combo, ingress, &prep)
+	candidates, filterReason, replayPlan, replayErr := p.orderTargetsWithResponsesReplay(r.Context(), combo, ingress, &prep, replayInput)
+	if replayErr != "" {
+		res.fail(w, ingress, http.StatusBadRequest, "invalid stateless Responses request: "+replayErr, "invalid_request_error")
+		return
+	}
 	if len(candidates) == 0 {
 		if msg, ok := emptyCandidateMessage(combo, &prep, filterReason, meta.Model); ok {
 			res.fail(w, ingress, http.StatusBadRequest, msg, "invalid_request_error")
@@ -418,6 +429,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 		}
 		res.fail(w, ingress, http.StatusInternalServerError, "combo has no targets: "+meta.Model, "api_error")
 		return
+	}
+	if replayPlan != nil {
+		r = r.WithContext(withResponsesReplayPlan(r.Context(), replayPlan))
 	}
 	// ordered is the normal relative order. A verified source may be attempted
 	// first, but a change discovered by the fresh check must not promote that
@@ -813,6 +827,14 @@ func emptyCandidateMessage(combo *domain.Combo, prep *attachmentPrep, filterReas
 // targets are only deferred, never dropped, so an all-backed-off combo still
 // resolves and retries its least-bad option among attachment-compatible targets.
 func (p *Proxy) orderTargets(ctx context.Context, combo *domain.Combo, ingress codec, prep *attachmentPrep) ([]domain.ComboTarget, string) {
+	targets, reason, _, replayErr := p.orderTargetsWithResponsesReplay(ctx, combo, ingress, prep, nil)
+	if replayErr != "" {
+		return nil, replayErr
+	}
+	return targets, reason
+}
+
+func (p *Proxy) orderTargetsWithResponsesReplay(ctx context.Context, combo *domain.Combo, ingress codec, prep *attachmentPrep, replayInput *responsesReplayInput) ([]domain.ComboTarget, string, *responsesReplayPlan, string) {
 	// Disabled targets and archived providers are explicit user choices: drop
 	// them from resolution entirely (unlike backoff, which only defers). The
 	// Provider nil-guard keeps unit tests that omit the hydrated provider working.
@@ -882,17 +904,29 @@ func (p *Proxy) orderTargets(ctx context.Context, combo *domain.Combo, ingress c
 	}
 
 	if len(compatible) == 0 {
-		return nil, firstFilterReason
+		return nil, firstFilterReason, nil, ""
 	}
-	// Provider-owned Responses state must reach exactly one provider/model.
-	// The check runs before health ordering so an ambiguous request consumes no
-	// backoff skip credit and contacts no upstream.
-	if needResponses {
-		if msg := ambiguousResponsesRoute(compatible); msg != "" {
-			return nil, msg
+	var replayPlan *responsesReplayPlan
+	if replayInput != nil && responsesReplayProfiles(compatible) {
+		if replayInput.unsafe != "" {
+			return nil, "", nil, replayInput.unsafe
+		}
+		if replayInput.req != nil {
+			if plan, updated, ok := p.buildResponsesReplayPlan(ctx, replayInput.req, compatible); ok {
+				replayPlan = plan
+				compatible = updated
+			}
 		}
 	}
-	return p.orderCompatibleTargets(combo, compatible), ""
+	// Provider-owned Responses state must reach exactly one provider/model.
+	// The scoped replay policy can project foreign items per attempt, so it
+	// bypasses only this ambiguity rejection. Order and health are unchanged.
+	if needResponses && replayPlan == nil {
+		if msg := ambiguousResponsesRoute(compatible); msg != "" {
+			return nil, msg, nil, ""
+		}
+	}
+	return p.orderCompatibleTargets(combo, compatible), "", replayPlan, ""
 }
 
 // orderCompatibleTargets receives only structurally compatible active targets.
@@ -946,9 +980,23 @@ func (p *Proxy) servePassthrough(w http.ResponseWriter, ctx context.Context, res
 	if err != nil {
 		return terminal(http.StatusBadRequest, "invalid JSON body", "invalid_request_error")
 	}
+	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, reqModelFromBody(rewritten))
+	if replayErr != nil {
+		return responsesReplayUnavailableResult()
+	}
+	if scoped {
+		rewritten, _, err = projectResponsesReplayNative(rewritten, replay)
+		if err != nil {
+			return responsesReplayProjectionError()
+		}
+		ctx = withResponsesReplayAttempt(ctx, replay)
+	}
 
 	status, respBody, err := p.forward(ctx, provider, ingress.upstreamPath, rewritten, clientHeaders)
 	if err != nil {
+		if ar, ok := mapResponsesReplayErr(err); ok {
+			return ar
+		}
 		if ar, ok := mapChatReplayErr(err); ok {
 			return ar
 		}
@@ -962,9 +1010,13 @@ func (p *Proxy) servePassthrough(w http.ResponseWriter, ctx context.Context, res
 	// body, which already matches the ingress format.
 	inTok, outTok := parseUsage(respBody, ingress.id)
 	res.inTok, res.outTok = inTok, outTok
+	authoritative := replay != nil && replay.observeNativeUnary(respBody)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(respBody)
+	n, werr := w.Write(respBody)
+	if authoritative && werr == nil && n == len(respBody) {
+		replay.commitDelivered(ctx)
+	}
 	return committed().withTokens(inTok, outTok)
 }
 
@@ -998,6 +1050,15 @@ func (p *Proxy) serveTranslated(w http.ResponseWriter, ctx context.Context, res 
 	applyUpstreamModel(req, upstreamModel)
 	req.Model = applyClaudeCodeTargetModel(ctx, provider, req.Model)
 	provider = p.ensureXAIChatProviderForModel(ctx, provider, req.Model)
+	replay, scoped, replayErr := p.responsesReplayAttemptFor(ctx, provider, upstreamModel, req.Model)
+	if replayErr != nil {
+		return responsesReplayUnavailableResult()
+	}
+	if scoped {
+		if _, err := projectResponsesReplayIR(req, replay); err != nil {
+			return responsesReplayProjectionError()
+		}
+	}
 	// Encode the upstream transport: stream-only backends collect SSE and
 	// require stream:true on the wire; regular unary backends stay false.
 	req.Stream = backend.streamOnly
@@ -1028,6 +1089,12 @@ func (p *Proxy) serveTranslated(w http.ResponseWriter, ctx context.Context, res 
 		}
 		return terminal(http.StatusBadRequest, err.Error(), "invalid_request_error")
 	}
+	if scoped {
+		if reqModelFromBody(upstreamBody) != replay.bind.WireModel {
+			return responsesReplayUnavailableResult()
+		}
+		ctx = withResponsesReplayAttempt(ctx, replay)
+	}
 	ctx = p.xaiChatAttemptContext(ctx, provider, upstreamModel, upstreamBody)
 	if backend.streamOnly {
 		return p.serveStreamOnlyUnary(w, ctx, res, ingress, backend, provider, upstreamModel, upstreamBody, req)
@@ -1035,6 +1102,9 @@ func (p *Proxy) serveTranslated(w http.ResponseWriter, ctx context.Context, res 
 
 	status, respBody, err := p.forward(ctx, provider, backend.upstreamPath, upstreamBody, nil)
 	if err != nil {
+		if ar, ok := mapResponsesReplayErr(err); ok {
+			return ar
+		}
 		if ar, ok := mapChatReplayErr(err); ok {
 			return ar
 		}
@@ -1093,11 +1163,17 @@ func (p *Proxy) serveTranslated(w http.ResponseWriter, ctx context.Context, res 
 	if responseDropsResponsesOpaque(resp.Content) && !stamped {
 		noteResponsesOmission(res, observability.Logger(ctx, p.logger), ingress.id)
 	}
+	if replay != nil {
+		replay.observeIRResponse(resp)
+	}
 	res.inTok, res.outTok = inTok, outTok
 	res.status = http.StatusOK
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out)
+	n, werr := w.Write(out)
+	if replay != nil && replay.completedIR() && werr == nil && n == len(out) {
+		replay.commitDelivered(ctx)
+	}
 	return committed().withTokens(inTok, outTok)
 }
 
@@ -1117,6 +1193,9 @@ func (p *Proxy) serveStreamOnlyUnary(w http.ResponseWriter, ctx context.Context,
 	}
 	defer closeWrite()
 	if err != nil {
+		if ar, ok := mapResponsesReplayErr(err); ok {
+			return ar
+		}
 		if ar, ok := mapChatReplayErr(err); ok {
 			return ar
 		}
@@ -1141,6 +1220,27 @@ func (p *Proxy) serveStreamOnlyUnary(w http.ResponseWriter, ctx context.Context,
 				return responses.DecodeStreamCodexReconciledObserved(r, observeEmit, order.observe)
 			}
 			return responses.DecodeStreamAwaitingItemIDObserved(r, observeEmit, order.observe)
+		}
+	}
+	replay := responsesReplayAttemptFrom(ctx)
+	if replay != nil {
+		if backend.id == grokBuildCodec.id {
+			// Native replay needs the reconciled decoder and a real terminal
+			// signal; the synthesized EOF EventFinish is not completion.
+			collectBackend.decodeStream = func(r io.Reader, emit func(ir.StreamEvent) error) error {
+				return responses.DecodeStreamAwaitingItemIDReconciledTerminal(r, func(ev ir.StreamEvent) error {
+					replay.observeIRStream(ev)
+					return emit(ev)
+				}, replay.noteIRCompletion)
+			}
+		} else {
+			inner := collectBackend.decodeStream
+			collectBackend.decodeStream = func(r io.Reader, emit func(ir.StreamEvent) error) error {
+				return inner(r, func(ev ir.StreamEvent) error {
+					replay.observeIRStream(ev)
+					return emit(ev)
+				})
+			}
 		}
 	}
 	irResp, err := collectStreamResponse(resp.Body, collectBackend, writeFrame, upstreamModel, req.Tools)
@@ -1209,7 +1309,10 @@ func (p *Proxy) serveStreamOnlyUnary(w http.ResponseWriter, ctx context.Context,
 	res.usageEstimated = usageEstimated
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out)
+	n, werr := w.Write(out)
+	if replay != nil && replay.completedIR() && werr == nil && n == len(out) {
+		replay.commitDelivered(ctx)
+	}
 	if usageEstimated {
 		return committed().withEstimatedTokens(inTok, outTok)
 	}
@@ -2457,9 +2560,8 @@ func writeErr(w http.ResponseWriter, c codec, status int, message, errType strin
 	_, _ = w.Write(c.encodeError(message, errType))
 }
 
-// authResult is the display label plus a uniqueness-safe tenant scope.
-// Name is the access-key label (or "(open)") for request logs. Scope is the
-// stored key hash, never the display name; open mode uses openTenantScope.
+// authResult is the display label and internal caller scope. Scope is the
+// verified key hash or the shared openTenantScope when no keys exist.
 type authResult struct {
 	Name  string
 	Scope string

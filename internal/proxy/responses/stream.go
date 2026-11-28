@@ -282,6 +282,14 @@ func DecodeStreamAwaitingItemIDReconciled(r io.Reader, emit func(ir.StreamEvent)
 	return decodeStreamBoundedParts(r, emit, maxRetainedToolArgBytes, maxTrackedToolCalls, maxRetainedTextBytes, maxTrackedTextItems, maxTrackedTextParts, maxPendingTextBytes, maxPendingTextEvents, maxRetainedReasoningBytes, maxTrackedReasoningItems, maxTrackedReasoningParts, decodePolicy{awaitItemID: true, reconcileReasoning: true})
 }
 
+// DecodeStreamAwaitingItemIDReconciledTerminal is the Grok Build native replay
+// decode. It matches DecodeStreamAwaitingItemIDReconciled and additionally
+// reports an actual completed or incomplete terminal status. A synthesized
+// EventFinish at EOF is not a terminal signal.
+func DecodeStreamAwaitingItemIDReconciledTerminal(r io.Reader, emit func(ir.StreamEvent) error, terminal func(string)) error {
+	return decodeStreamBoundedParts(r, emit, maxRetainedToolArgBytes, maxTrackedToolCalls, maxRetainedTextBytes, maxTrackedTextItems, maxTrackedTextParts, maxPendingTextBytes, maxPendingTextEvents, maxRetainedReasoningBytes, maxTrackedReasoningItems, maxTrackedReasoningParts, decodePolicy{awaitItemID: true, reconcileReasoning: true, onTerminal: terminal})
+}
+
 // DecodeStreamCodexReconciled is the Codex-to-Responses policy. Codex may send
 // the authoritative reasoning encrypted_content after the completion frame, or
 // only in the terminal output array, so a completion without explicit bytes is
@@ -403,6 +411,9 @@ type decodePolicy struct {
 	// onUnsupported reports original output that the projection drops. It is a
 	// side channel and must not change client emission or fail the decode.
 	onUnsupported func()
+	// onTerminal reports the status of an accepted completion or incomplete
+	// frame. It is nil on every path that does not need authoritative delivery.
+	onTerminal func(string)
 }
 
 // decodeStreamBoundedParts adds the content-part budget so tests can inject a
@@ -410,6 +421,7 @@ type decodePolicy struct {
 func decodeStreamBoundedParts(r io.Reader, emit func(ir.StreamEvent) error, maxArgBytes, maxCalls, maxTextBytes, maxTextItems, maxTextParts, maxPendingBytes, maxPendingEvents, maxReasoningBytes, maxReasoningItems, maxReasoningParts int, policy decodePolicy) error {
 	awaitItemID, reconcileReasoning, observe := policy.awaitItemID, policy.reconcileReasoning, policy.observe
 	onUnsupported := policy.onUnsupported
+	onTerminal := policy.onTerminal
 	reader := sse.NewReader(r)
 	started := false
 	startID, startModel := "", ""
@@ -629,6 +641,9 @@ func decodeStreamBoundedParts(r io.Reader, emit func(ir.StreamEvent) error, maxA
 				// a valid final-only call in the first completion is still accepted.
 				if err := dec.observeFinal(env.Response.Output); err != nil {
 					return err
+				}
+				if onTerminal != nil {
+					onTerminal(env.Response.Status)
 				}
 				if env.Response.Usage != nil {
 					u := usageFromWire(env.Response.Usage)
