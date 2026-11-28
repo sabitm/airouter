@@ -433,73 +433,6 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 	if replayPlan != nil {
 		r = r.WithContext(withResponsesReplayPlan(r.Context(), replayPlan))
 	}
-	// ordered is the normal relative order. A verified source may be attempted
-	// first, but a change discovered by the fresh check must not promote that
-	// provider's portable attempt ahead of this order.
-	ordered := candidates
-	var pinTarget *domain.ComboTarget
-	if chatDecision.Pin {
-		if testGrokChatBeforeFresh != nil {
-			testGrokChatBeforeFresh()
-		}
-		switch {
-		case chatDecision.Grok():
-			if _, ok := pinGrokChatTarget(ordered, chatDecision.Turn.Bind); ok {
-				for i := range ordered {
-					if !grokChatSourceAvailable(ordered[i], chatDecision.Turn.Bind) {
-						continue
-					}
-					fresh, ok := p.freshGrokChatTarget(r.Context(), ordered[i], chatDecision.Turn.Bind)
-					if ok {
-						pinTarget = &fresh
-					}
-					break
-				}
-			}
-		case chatDecision.Codex():
-			if _, ok := pinCodexChatTarget(ordered, chatDecision.Turn.Bind); ok {
-				for i := range ordered {
-					if !codexChatSourceAvailable(ordered[i], chatDecision.Turn.Bind) {
-						continue
-					}
-					fresh, ok := p.freshCodexChatTarget(r.Context(), ordered[i], chatDecision.Turn.Bind)
-					if ok {
-						pinTarget = &fresh
-					}
-					break
-				}
-			}
-		case chatDecision.XAI():
-			if _, ok := pinXAIChatTarget(ordered, chatDecision.Turn.Bind); ok {
-				for i := range ordered {
-					if !xaiChatSourceAvailable(ordered[i], chatDecision.Turn.Bind) {
-						continue
-					}
-					fresh, ok := p.freshXAIChatTarget(r.Context(), ordered[i], chatDecision.Turn.Bind)
-					if ok {
-						pinTarget = &fresh
-					}
-					break
-				}
-			}
-		}
-	}
-	if pinTarget != nil {
-		var next []domain.ComboTarget
-		var ok bool
-		switch {
-		case chatDecision.Grok():
-			next, ok = pinGrokChatTarget(ordered, chatDecision.Turn.Bind)
-		case chatDecision.Codex():
-			next, ok = pinCodexChatTarget(ordered, chatDecision.Turn.Bind)
-		case chatDecision.XAI():
-			next, ok = pinXAIChatTarget(ordered, chatDecision.Turn.Bind)
-		}
-		if ok {
-			next[0] = *pinTarget
-			candidates = next
-		}
-	}
 	if hasOpencodeTarget(candidates) {
 		// Capture only for requests that can reach OpenCode. The original body is
 		// needed because translation drops unknown session metadata.
@@ -545,21 +478,15 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 			last = callerCanceledResult()
 			break
 		}
-		pinned := pinTarget != nil && i == 0
 		attemptBody := body
 		attemptCtx := r.Context()
 		if chatPortable != nil {
-			// Every attempt starts with scrubbed history. Only translated
-			// attempts with a verified source can restore opaque state.
+			// Every attempt starts with scrubbed history. Only an attempt whose
+			// selected connection can verify a note restores opaque state.
 			attemptBody = chatPortable
-			switch {
-			case pinned:
-				attemptCtx = withChatReplayAttempt(attemptCtx, chatDecision.Assistants, chatDecision.Turn.Bind.Model)
-			default:
-				if fresh, ok := p.freshChatReplayTarget(attemptCtx, t, chatDecision.Assistants); ok {
-					t = fresh
-					attemptCtx = withChatReplayAttempt(attemptCtx, chatDecision.Assistants, "")
-				}
+			if fresh, ok := p.freshChatReplayTarget(attemptCtx, t, chatDecision.Assistants); ok {
+				t = fresh
+				attemptCtx = withChatReplayAttempt(attemptCtx, chatDecision.Assistants)
 			}
 		}
 		provider := t.Provider
@@ -578,19 +505,6 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 			last = p.streamTranslated(w, attemptCtx, res, ingress, backend, provider, t.UpstreamModel, attemptBody, &prep)
 		} else {
 			last = p.serveTranslated(w, attemptCtx, res, ingress, backend, provider, t.UpstreamModel, attemptBody, &prep)
-		}
-
-		if pinned && last.retry && (last.logErr == skipLogCodexModel || last.logErr == skipLogXAIModel) {
-			if ctxErr(r.Context()) {
-				last = callerCanceledResult()
-				break
-			}
-			// The wire model cannot honor the pin. Restore the normal order,
-			// but allow older markers matching the actual model to replay.
-			pinTarget = nil
-			targets = ordered
-			i = -1
-			continue
 		}
 
 		attachmentSkip := last.retry && (last.logErr == skipLogAttachment || last.logErr == skipLogThinking)

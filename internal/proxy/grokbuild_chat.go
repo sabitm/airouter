@@ -31,11 +31,6 @@ var errGrokBuildReplayUnavailable = errors.New("grok build replay source unavail
 // reconnect that lands between route selection and send. Production leaves it nil.
 var testGrokBuildReplayResolved func(*domain.Provider)
 
-// testGrokChatBeforeFresh, when set, runs after combo hydration and before the
-// signed source is trusted for a pin. Tests use it to change the stored
-// connection in that window. Production leaves it nil.
-var testGrokChatBeforeFresh func()
-
 type grokChatEmitState struct {
 	scope   string
 	comboID int64
@@ -135,7 +130,7 @@ func grokChatBind(provider *domain.Provider, upstreamModel string, scope string,
 	}, true
 }
 
-// freshGrokChatTarget reloads the signed provider before a pin is trusted.
+// freshGrokChatTarget reloads the signed provider before replay is trusted.
 // A reconnect or deletion that landed after combo hydration must not keep
 // the ciphertext on that route. A store miss fails closed to the portable path.
 func (p *Proxy) freshGrokChatTarget(ctx context.Context, t domain.ComboTarget, bind grokbuild.ChatBind) (domain.ComboTarget, bool) {
@@ -167,34 +162,6 @@ func grokChatSourceAvailable(t domain.ComboTarget, bind grokbuild.ChatBind) bool
 		principal:  bind.Principal,
 		model:      bind.Model,
 	})
-}
-
-// pinGrokChatTarget moves the exact signed route to the front. Other routes
-// keep their relative order. The signed route is not appended again.
-func pinGrokChatTarget(candidates []domain.ComboTarget, bind grokbuild.ChatBind) ([]domain.ComboTarget, bool) {
-	idx := -1
-	for i, t := range candidates {
-		if grokChatSourceAvailable(t, bind) {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return candidates, false
-	}
-	pin := candidates[idx]
-	out := make([]domain.ComboTarget, 0, len(candidates))
-	out = append(out, pin)
-	for i, t := range candidates {
-		if i == idx {
-			continue
-		}
-		if t.ProviderID == pin.ProviderID && t.UpstreamModel == pin.UpstreamModel {
-			continue
-		}
-		out = append(out, t)
-	}
-	return out, true
 }
 
 func (p *Proxy) bridgeMAC(payload []byte) ([]byte, bool) {

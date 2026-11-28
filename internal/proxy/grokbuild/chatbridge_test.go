@@ -55,17 +55,18 @@ func TestStampParsePreservesExactState(t *testing.T) {
 	}
 	body := assistantBody(mustMarshal(t, details))
 	decision, err := ParseChatBridge([]byte(body), "caller-1", 7, verify)
-	if err != nil || !decision.Pin {
-		t.Fatalf("parse: %v pin=%v", err, decision.Pin)
+	if err != nil || !decision.Strip || len(decision.Assistants) != 1 || decision.Assistants[0].Turn == nil {
+		t.Fatalf("parse: %v %+v", err, decision.Assistants)
 	}
-	if decision.Turn.Bind != sampleBind() {
-		t.Fatalf("bind = %+v", decision.Turn.Bind)
+	turn := *decision.Assistants[0].Turn
+	if turn.Bind != sampleBind() {
+		t.Fatalf("bind = %+v", turn.Bind)
 	}
 	got, err := ApplyChatTurn([]ir.ContentBlock{
 		{Type: ir.BlockText, Text: "HelloWorld"},
 		{Type: ir.BlockToolUse, ToolID: "call_b", ToolName: "list", ToolInput: []byte(`{"path": "b"}`)},
 		{Type: ir.BlockToolUse, ToolID: "call_a", ToolName: "read", ToolInput: []byte(`{"path":"a"}`)},
-	}, decision.Turn)
+	}, turn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,11 +185,11 @@ func TestOlderTurnsStayVerifiable(t *testing.T) {
 	}
 	body := []byte(`{"model":"combo","messages":[{"role":"assistant","content":"HelloWorld","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read","arguments":"{}"}},{"id":"call_b","type":"function","function":{"name":"list","arguments":"{}"}}],"reasoning_details":` + string(mustMarshal(t, first)) + `},{"role":"user","content":"next"},{"role":"assistant","content":"","reasoning_details":` + string(mustMarshal(t, second)) + `}]}`)
 	decision, err := ParseChatBridge(body, "caller-1", 7, verify)
-	if err != nil || !decision.Pin || len(decision.Assistants) != 2 || decision.Assistants[0].Turn == nil {
+	if err != nil || !decision.Strip || len(decision.Assistants) != 2 || decision.Assistants[0].Turn == nil || decision.Assistants[1].Turn == nil {
 		t.Fatalf("history parse: %v %+v", err, decision.Assistants)
 	}
-	if decision.Turn.Reasoning[0].ID != "rs_late" || decision.Assistants[0].Turn.Reasoning[0].ID != "rs_a" {
-		t.Fatalf("pin/history ids = %s %s", decision.Turn.Reasoning[0].ID, decision.Assistants[0].Turn.Reasoning[0].ID)
+	if decision.Assistants[1].Turn.Reasoning[0].ID != "rs_late" || decision.Assistants[0].Turn.Reasoning[0].ID != "rs_a" {
+		t.Fatalf("history ids = %s %s", decision.Assistants[1].Turn.Reasoning[0].ID, decision.Assistants[0].Turn.Reasoning[0].ID)
 	}
 	other := sampleBind()
 	other.ProviderID = 9
@@ -198,8 +199,8 @@ func TestOlderTurnsStayVerifiable(t *testing.T) {
 	}
 	mixed := []byte(`{"model":"combo","messages":[{"role":"assistant","content":"HelloWorld","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read","arguments":"{}"}},{"id":"call_b","type":"function","function":{"name":"list","arguments":"{}"}}],"reasoning_details":` + string(mustMarshal(t, old)) + `},{"role":"assistant","content":"plain"}]}`)
 	decision, err = ParseChatBridge(mixed, "caller-1", 7, verify)
-	if err != nil || decision.Pin || decision.Assistants[0].Turn == nil || decision.Assistants[1].Marked {
-		t.Fatalf("older marker pinned latest: %v pin=%v %+v", err, decision.Pin, decision.Assistants)
+	if err != nil || !decision.Strip || decision.Assistants[0].Turn == nil || decision.Assistants[1].Marked {
+		t.Fatalf("older marker changed latest classification: %v %+v", err, decision.Assistants)
 	}
 }
 
@@ -280,12 +281,12 @@ func TestStructuralBridgeRejectsEscapedAndNested(t *testing.T) {
 	}
 	quoted := []byte(`{"messages":[{"role":"user","content":"see \\u0061irouter-grok-build-v1"},{"role":"assistant","content":"ok","reasoning_details":[{"type":"reasoning.text","text":"plain"}]}]}`)
 	decision, err := ParseChatBridge(quoted, "caller-1", 7, verify)
-	if err != nil || decision.Strip || decision.Pin {
+	if err != nil || decision.Strip {
 		t.Fatalf("quoted escape rejected: %v %+v", err, decision)
 	}
 	foreign := []byte(`{"messages":[{"role":"assistant","content":"ok","reasoning_details":[{"type":"reasoning.encrypted","format":"xai-responses-v1","data":"foreign-cipher"}]}]}`)
 	decision, err = ParseChatBridge(foreign, "caller-1", 7, verify)
-	if err != nil || decision.Strip || decision.Pin {
+	if err != nil || decision.Strip {
 		t.Fatalf("third-party detail rejected: %v %+v", err, decision)
 	}
 }
@@ -326,10 +327,10 @@ func TestStampAndParseShareBudget(t *testing.T) {
 	}
 	body := []byte(`{"messages":[{"role":"assistant","content":"visible","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}],"reasoning_details":` + string(mustMarshal(t, details)) + `}]}`)
 	decision, err := ParseChatBridge(body, "caller-1", 7, verify)
-	if err != nil || !decision.Pin {
+	if err != nil || !decision.Strip || len(decision.Assistants) != 1 || decision.Assistants[0].Turn == nil {
 		t.Fatalf("parser rejected its own stamp: %v", err)
 	}
-	if decision.Turn.Reasoning[0].ID != "rs_test" || decision.Turn.Layout[1].ID != "c" {
+	if decision.Assistants[0].Turn.Reasoning[0].ID != "rs_test" || decision.Assistants[0].Turn.Layout[1].ID != "c" {
 		t.Fatalf("parsed turn lost tool or reasoning")
 	}
 	over, err := StampChatDetails(build(fit+1), bind, mac)
@@ -366,7 +367,7 @@ func TestHiddenMarkerRejectedBeforeCollapse(t *testing.T) {
 	signed := string(mustMarshal(t, details))
 	ordinary := []byte(`{"model":"combo","messages":[{"role":"user","content":"see airouter-grok-build-v1"},{"role":"assistant","content":"ok","reasoning_details":[{"type":"reasoning.encrypted","format":"xai-responses-v1","data":"foreign"}]}],"content":"duplicate","content":"kept"}`)
 	decision, err := ParseChatBridge(ordinary, "caller-1", 7, verify)
-	if err != nil || decision.Strip || decision.Pin {
+	if err != nil || decision.Strip {
 		t.Fatalf("ordinary mention or duplicate rejected: %v %+v", err, decision)
 	}
 	cases := []string{
@@ -404,7 +405,7 @@ func TestNestedStampedEntryRejected(t *testing.T) {
 	}
 	quoted := []byte(`{"messages":[{"role":"user","content":"see airouter-grok-build-v1"},{"role":"assistant","content":"ok","reasoning_details":[{"type":"reasoning.text","text":"plain"}]}]}`)
 	decision, err := ParseChatBridge(quoted, "caller-1", 7, verify)
-	if err != nil || decision.Strip || decision.Pin {
+	if err != nil || decision.Strip {
 		t.Fatalf("quoted format rejected: %v %+v", err, decision)
 	}
 }

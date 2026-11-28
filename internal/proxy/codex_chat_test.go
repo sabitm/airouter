@@ -211,7 +211,7 @@ func TestCodexChatPortableFailoverAndOlderHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := startChatProxyTransport(t, st, authRouteTransport{byAuth: map[string]string{
+	ts, px := startChatProxyTransportWithProxy(t, st, authRouteTransport{byAuth: map[string]string{
 		"Bearer access-acct-a": upA.URL,
 		"Bearer access-acct-b": upB.URL,
 	}})
@@ -229,32 +229,49 @@ func TestCodexChatPortableFailoverAndOlderHistory(t *testing.T) {
 	raw, _ := json.Marshal(body)
 	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, string(raw))
 	if resp.StatusCode != http.StatusOK || bCap.n != 1 {
-		t.Fatalf("older marker pinned or failed: %d B=%d %s", resp.StatusCode, bCap.n, out)
+		t.Fatalf("older marker reordered or failed: %d B=%d %s", resp.StatusCode, bCap.n, out)
 	}
 	if !strings.Contains(aCap.lastBody(), `"encrypted_content":"cipher-a"`) || strings.Contains(bCap.lastBody(), "cipher-a") || strings.Contains(bCap.lastBody(), "rs_a") || !strings.Contains(bCap.lastBody(), "sum-a") {
 		t.Fatalf("wrong history on failover: A=%s B=%s", aCap.lastBody(), bCap.lastBody())
 	}
 	latest := extractChatDetails(t, out)
-	aCap.failN = 0
 	replay := replayBody("combo", latest, "from-b", "", false)
+
+	// A healthy primary runs first even though the latest verified reply came
+	// from B. B state must not reach A; its readable summary must.
+	aCap.failN = 0
+	px.clearBackoff(a.ID)
+	beforeA, beforeB := aCap.n, bCap.n
 	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replay)
-	if resp.StatusCode != http.StatusOK || bCap.n < 2 {
-		t.Fatalf("same-source pin failed: %d B=%d A=%d %s", resp.StatusCode, bCap.n, aCap.n, out)
+	if resp.StatusCode != http.StatusOK || aCap.n != beforeA+1 || bCap.n != beforeB {
+		t.Fatalf("route-first status %d A=%d B=%d %s", resp.StatusCode, aCap.n-beforeA, bCap.n-beforeB, out)
 	}
-	if !strings.Contains(bCap.lastBody(), "cipher-b") || strings.Contains(aCap.lastBody(), "cipher-b") {
-		t.Fatalf("ciphertext went to the wrong source")
+	if strings.Contains(aCap.lastBody(), "cipher-b") || strings.Contains(aCap.lastBody(), "rs_b") || !strings.Contains(aCap.lastBody(), "sum-b") {
+		t.Fatalf("B state handling on A: %s", aCap.lastBody())
 	}
-	beforeA := aCap.n
-	bCap.failN = bCap.n + 1
+
+	// Standard precommit failover selects B only after A fails. B restores its
+	// own ciphertext from the same portable original.
+	aCap.failN = aCap.n + 1
+	beforeA, beforeB = aCap.n, bCap.n
 	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replay)
-	if resp.StatusCode != http.StatusOK || aCap.n != beforeA+1 {
-		t.Fatalf("portable failover failed: %d A=%d B=%d %s", resp.StatusCode, aCap.n, bCap.n, out)
+	if resp.StatusCode != http.StatusOK || aCap.n != beforeA+1 || bCap.n != beforeB+1 {
+		t.Fatalf("failover status %d A=%d B=%d %s", resp.StatusCode, aCap.n-beforeA, bCap.n-beforeB, out)
 	}
-	if strings.Contains(aCap.lastBody(), "cipher-b") || strings.Contains(aCap.lastBody(), "rs_b") {
-		t.Fatalf("B ciphertext sent to A: %s", aCap.lastBody())
+	if strings.Contains(aCap.lastBody(), "cipher-b") || !strings.Contains(bCap.lastBody(), "cipher-b") {
+		t.Fatalf("failover replay A=%s B=%s", aCap.lastBody(), bCap.lastBody())
 	}
-	if !strings.Contains(aCap.lastBody(), "sum-b") {
-		t.Fatalf("readable summary lost: %s", aCap.lastBody())
+
+	// A recovers under normal health and the configured first target wins again.
+	aCap.failN = 0
+	px.clearBackoff(a.ID)
+	beforeA, beforeB = aCap.n, bCap.n
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replay)
+	if resp.StatusCode != http.StatusOK || aCap.n != beforeA+1 || bCap.n != beforeB {
+		t.Fatalf("recover status %d A=%d B=%d %s", resp.StatusCode, aCap.n-beforeA, bCap.n-beforeB, out)
+	}
+	if strings.Contains(aCap.lastBody(), "cipher-b") || strings.Contains(aCap.lastBody(), "rs_b") || !strings.Contains(aCap.lastBody(), "sum-b") {
+		t.Fatalf("recovered A history: %s", aCap.lastBody())
 	}
 }
 
@@ -509,6 +526,8 @@ func TestCodexChatWireModelAndPortableFallback(t *testing.T) {
 				}
 			}
 			changed := bytes.Replace([]byte(same), []byte(`,"reasoning_effort":"high"`), nil, 1)
+			// The final wire model no longer matches the signed turn. This is a
+			// portable replay miss on the same normal target, not a skip or retry.
 			before = cap.n
 			auth := len(cap.auth)
 			resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, string(changed))

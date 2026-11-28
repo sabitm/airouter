@@ -300,32 +300,6 @@ func xaiChatSourceAvailable(t domain.ComboTarget, bind grokbuild.ChatBind) bool 
 	}, xaigrant.ResponsesURL)
 }
 
-func pinXAIChatTarget(candidates []domain.ComboTarget, bind grokbuild.ChatBind) ([]domain.ComboTarget, bool) {
-	idx := -1
-	for i, t := range candidates {
-		if xaiChatSourceAvailable(t, bind) {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return candidates, false
-	}
-	pin := candidates[idx]
-	out := make([]domain.ComboTarget, 0, len(candidates))
-	out = append(out, pin)
-	for i, t := range candidates {
-		if i == idx {
-			continue
-		}
-		if t.ProviderID == pin.ProviderID && t.UpstreamModel == pin.UpstreamModel {
-			continue
-		}
-		out = append(out, t)
-	}
-	return out, true
-}
-
 func (p *Proxy) xaiChatCanSign() bool {
 	if p == nil || p.store == nil {
 		return false

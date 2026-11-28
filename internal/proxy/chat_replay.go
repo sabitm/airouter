@@ -11,14 +11,13 @@ import (
 )
 
 type chatReplayAttempt struct {
-	notes       []grokbuild.AssistantNote
-	pinnedModel string
+	notes []grokbuild.AssistantNote
 }
 
 type chatReplayAttemptKey struct{}
 
-func withChatReplayAttempt(ctx context.Context, notes []grokbuild.AssistantNote, pinnedModel string) context.Context {
-	return context.WithValue(ctx, chatReplayAttemptKey{}, chatReplayAttempt{notes: notes, pinnedModel: pinnedModel})
+func withChatReplayAttempt(ctx context.Context, notes []grokbuild.AssistantNote) context.Context {
+	return context.WithValue(ctx, chatReplayAttemptKey{}, chatReplayAttempt{notes: notes})
 }
 
 // Reload only a normally selected target with a potential match. This must not
@@ -49,8 +48,9 @@ func (p *Proxy) freshChatReplayTarget(ctx context.Context, t domain.ComboTarget,
 }
 
 // Use the finalized readable request to identify the wire model. A Codex
-// route can have more than one wire model depending on effort. The send guard
-// checks the body again after any replay encoding and preparation.
+// route can have more than one wire model depending on effort. A mismatch
+// leaves the readable summary in place and keeps the ordinary attempt. The
+// send guard checks the body again after any replay encoding and preparation.
 func restoreChatReplay(ctx context.Context, req *ir.Request, backend codec, provider *domain.Provider, routeModel string, body []byte) (context.Context, []byte, error) {
 	attempt, ok := ctx.Value(chatReplayAttemptKey{}).(chatReplayAttempt)
 	if !ok {
@@ -65,9 +65,6 @@ func restoreChatReplay(ctx context.Context, req *ir.Request, backend codec, prov
 	var profile grokbuild.ReplayProfile
 	switch backend.id {
 	case codexCodec.id:
-		if attempt.pinnedModel != "" && attempt.pinnedModel != model {
-			return ctx, nil, errCodexReplayModelMismatch
-		}
 		profile = grokbuild.CodexReplayProfile()
 		bind, ok = codexChatBind(provider, routeModel, model, emit.scope, emit.comboID)
 	case grokBuildCodec.id:
@@ -75,9 +72,6 @@ func restoreChatReplay(ctx context.Context, req *ir.Request, backend codec, prov
 		bind, ok = grokChatBind(provider, routeModel, emit.scope, emit.comboID)
 		ok = ok && model == bind.Model
 	case responsesCodec.id:
-		if attempt.pinnedModel != "" && attempt.pinnedModel != model {
-			return ctx, nil, errXAIReplayModelMismatch
-		}
 		profile = grokbuild.XAIReplayProfile()
 		bind, ok = xaiChatBind(provider, routeModel, model, emit.scope, emit.comboID)
 	default:

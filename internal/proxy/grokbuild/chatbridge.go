@@ -183,7 +183,7 @@ type ChatReasoningItem struct {
 	Index     int
 }
 
-// ChatTurn is the latest assistant reply's verified replay state.
+// ChatTurn is one assistant reply's verified replay state.
 type ChatTurn struct {
 	Bind      ChatBind
 	Layout    []ChatLayoutItem
@@ -191,10 +191,9 @@ type ChatTurn struct {
 }
 
 // AssistantNote is one assistant message in chat order. Summary is the signed
-// readable text. Turn is set for every verified marked assistant. Only the
-// latest assistant's turn may pin routing. A verified marker authenticates
-// Airouter provenance. It is not a claim that ciphertext is portable across
-// accounts.
+// readable text. Turn is set for every verified marked assistant. A verified
+// marker authenticates Airouter provenance. It is not a claim that ciphertext
+// is portable across accounts.
 type AssistantNote struct {
 	Summary  string
 	Turn     *ChatTurn
@@ -202,26 +201,13 @@ type AssistantNote struct {
 	Protocol string
 }
 
-// ChatDecision is the pre-token classification of one Chat request.
-// Pin means the latest assistant reply has verified replay state. Source
-// availability is decided by the caller. Strip means some assistant message
-// carries this bridge and the portable body must drop it.
+// ChatDecision is the pre-token classification of one Chat request. Strip
+// means some assistant message carries this bridge and the portable body must
+// drop it. Assistants retains every verified note for per-target replay.
 type ChatDecision struct {
-	Pin        bool
 	Strip      bool
-	Protocol   string
-	Turn       ChatTurn
 	Assistants []AssistantNote
 }
-
-// Grok reports whether the pinned marker is a Grok Build marker.
-func (d ChatDecision) Grok() bool { return d.Pin && d.Protocol == chatBridgeProtocol }
-
-// Codex reports whether the pinned marker is a Codex marker.
-func (d ChatDecision) Codex() bool { return d.Pin && d.Protocol == codexReplayProtocol }
-
-// XAI reports whether the pinned marker is a public xAI marker.
-func (d ChatDecision) XAI() bool { return d.Pin && d.Protocol == xaiReplayProtocol }
 
 type macFunc func([]byte) ([]byte, bool)
 type verifyFunc func([]byte, []byte) bool
@@ -556,7 +542,7 @@ func parseChatReplay(body []byte, scope string, comboID int64, state parseState)
 		if err != nil {
 			return ChatDecision{}, err
 		}
-		// Every verified turn is retained. Only the latest assistant reply pins.
+		// Every verified turn is retained for per-target replay.
 		decision.Assistants[n] = note
 		if note.Marked {
 			decision.Strip = true
@@ -564,12 +550,6 @@ func parseChatReplay(body []byte, scope string, comboID int64, state parseState)
 	}
 	if marked && !decision.Strip {
 		return ChatDecision{}, state.rejected(body)
-	}
-	last := decision.Assistants[len(decision.Assistants)-1]
-	if last.Turn != nil {
-		decision.Pin = true
-		decision.Turn = *last.Turn
-		decision.Protocol = last.Protocol
 	}
 	return decision, nil
 }

@@ -22,6 +22,7 @@ import (
 	"airouter/internal/oauth"
 	"airouter/internal/proxy/grokbuild"
 	"airouter/internal/store"
+	"airouter/internal/xaigrant"
 )
 
 type chatCapture struct {
@@ -109,6 +110,12 @@ func startChatProxy(t *testing.T, st *store.Store, upstream string) *httptest.Se
 
 func startChatProxyTransport(t *testing.T, st *store.Store, rt http.RoundTripper) *httptest.Server {
 	t.Helper()
+	ts, _ := startChatProxyTransportWithProxy(t, st, rt)
+	return ts
+}
+
+func startChatProxyTransportWithProxy(t *testing.T, st *store.Store, rt http.RoundTripper) (*httptest.Server, *Proxy) {
+	t.Helper()
 	mux := http.NewServeMux()
 	px := NewWithOAuth(st, slog.New(slog.NewTextHandler(io.Discard, nil)), oauth.New(st))
 	px.streamClient = &http.Client{Transport: rt}
@@ -116,7 +123,7 @@ func startChatProxyTransport(t *testing.T, st *store.Store, rt http.RoundTripper
 	px.Mount(mux)
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
-	return ts
+	return ts, px
 }
 
 type authRouteTransport struct {
@@ -126,7 +133,7 @@ type authRouteTransport struct {
 
 func (a authRouteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	base := ""
-	if grokbuild.IsFixedInferenceURL(r.URL.String()) || codexgrant.IsStandardResponsesURL(r.URL.String()) {
+	if grokbuild.IsFixedInferenceURL(r.URL.String()) || codexgrant.IsStandardResponsesURL(r.URL.String()) || xaigrant.IsStandardResponsesURL(r.URL.String()) {
 		base = a.byAuth[r.Header.Get("Authorization")]
 	} else if a.plain != "" {
 		base = a.plain
@@ -351,7 +358,7 @@ func TestGrokChatBridgeUnaryLateCipher(t *testing.T) {
 	}
 }
 
-func TestGrokChatPinnedSourceWinsDespiteRank(t *testing.T) {
+func TestGrokChatLatestSourceDoesNotReorderFailover(t *testing.T) {
 	low := &chatCapture{sse: grokChatSSE("from-a", "cipher-a", "sum-a", false)}
 	high := &chatCapture{sse: grokChatSSE("from-b", "cipher-b", "sum-b", false)}
 	upA := httptest.NewServer(low)
@@ -371,7 +378,7 @@ func TestGrokChatPinnedSourceWinsDespiteRank(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := startChatProxyTransport(t, st, authRouteTransport{byAuth: map[string]string{
+	ts, px := startChatProxyTransportWithProxy(t, st, authRouteTransport{byAuth: map[string]string{
 		"Bearer access-conn-a": upA.URL,
 		"Bearer access-conn-b": upB.URL,
 	}})
@@ -386,10 +393,43 @@ func TestGrokChatPinnedSourceWinsDespiteRank(t *testing.T) {
 	if err := st.SetTargetEnabled(context.Background(), comboTargetID(t, st, "combo", a.ID), true); err != nil {
 		t.Fatal(err)
 	}
-	beforeA := low.n
-	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replayBody("combo", details, "from-b", "", true))
-	if resp.StatusCode != http.StatusOK || !strings.Contains(high.lastBody(), "cipher-b") || low.n != beforeA {
-		t.Fatalf("pin status %d Acalls=%d B=%s", resp.StatusCode, low.n-beforeA, high.lastBody())
+	replay := replayBody("combo", details, "from-b", "", true)
+
+	// A healthy primary keeps the configured order even though the latest
+	// verified reply came from B. A gets readable history only.
+	beforeA, beforeB := low.n, high.n
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replay)
+	if resp.StatusCode != http.StatusOK || low.n != beforeA+1 || high.n != beforeB {
+		t.Fatalf("route-first status %d A=%d B=%d", resp.StatusCode, low.n-beforeA, high.n-beforeB)
+	}
+	if sent := low.lastBody(); strings.Contains(sent, "cipher-b") || strings.Contains(sent, "rs_out") || strings.Contains(sent, grokbuild.ChatBridgeFormat) {
+		t.Fatalf("B state reached A: %s", sent)
+	} else if !strings.Contains(sent, "sum-b") || !strings.Contains(sent, "from-b") {
+		t.Fatalf("A lost readable B history: %s", sent)
+	}
+
+	// Standard precommit failover selects B and restores B's verified state.
+	low.failN = low.n + 1
+	beforeA, beforeB = low.n, high.n
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replay)
+	if resp.StatusCode != http.StatusOK || low.n != beforeA+1 || high.n != beforeB+1 {
+		t.Fatalf("failover status %d A=%d B=%d", resp.StatusCode, low.n-beforeA, high.n-beforeB)
+	}
+	if strings.Contains(low.lastBody(), "cipher-b") || !strings.Contains(high.lastBody(), "cipher-b") {
+		t.Fatalf("failover replay A=%s B=%s", low.lastBody(), high.lastBody())
+	}
+
+	// Once A is healthy again, the configured first target wins without a
+	// marker-derived reorder or extra attempt.
+	low.failN = 0
+	px.clearBackoff(a.ID)
+	beforeA, beforeB = low.n, high.n
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replay)
+	if resp.StatusCode != http.StatusOK || low.n != beforeA+1 || high.n != beforeB {
+		t.Fatalf("recover status %d A=%d B=%d", resp.StatusCode, low.n-beforeA, high.n-beforeB)
+	}
+	if sent := low.lastBody(); strings.Contains(sent, "cipher-b") || strings.Contains(sent, grokbuild.ChatBridgeFormat) {
+		t.Fatalf("recovery leaked B state: %s", sent)
 	}
 }
 
@@ -413,7 +453,7 @@ func TestGrokChatOriginFailureFallsBackClean(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := startChatProxyTransport(t, st, authRouteTransport{byAuth: map[string]string{
+	ts, px := startChatProxyTransportWithProxy(t, st, authRouteTransport{byAuth: map[string]string{
 		"Bearer access-conn-a": upA.URL, "Bearer access-conn-b": upB.URL,
 	}})
 	resp, out := chatPost(t, ts.URL+"/v1/chat/completions", key.Token, `{"model":"combo","messages":[{"role":"user","content":"seed"}]}`)
@@ -435,9 +475,16 @@ func TestGrokChatOriginFailureFallsBackClean(t *testing.T) {
 	}
 	next := extractChatDetails(t, out)
 	origin.failN = 0
+	px.clearBackoff(a.ID)
+	beforeOrigin, beforeFallback := origin.n, fallback.n
 	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replayBody("combo", next, "from-b", "", true))
-	if resp.StatusCode != http.StatusOK || !strings.Contains(fallback.lastBody(), "cipher-b") || strings.Contains(origin.lastBody(), "cipher-b") {
-		t.Fatalf("restamp did not pin B: %d A=%s B=%s", resp.StatusCode, origin.lastBody(), fallback.lastBody())
+	if resp.StatusCode != http.StatusOK || origin.n != beforeOrigin+1 || fallback.n != beforeFallback {
+		t.Fatalf("healthy primary reorder: %d A=%d B=%d", resp.StatusCode, origin.n-beforeOrigin, fallback.n-beforeFallback)
+	}
+	if sent := origin.lastBody(); strings.Contains(sent, "cipher-b") || strings.Contains(sent, grokbuild.ChatBridgeFormat) {
+		t.Fatalf("B state reached recovered A: %s", sent)
+	} else if !strings.Contains(sent, "sum-b") || !strings.Contains(sent, "from-b") {
+		t.Fatalf("recovered A lost readable B history: %s", sent)
 	}
 }
 
@@ -879,7 +926,7 @@ func TestGrokChatHistoryRetainsOlderSource(t *testing.T) {
 	}
 }
 
-func TestGrokChatOlderMarkerDoesNotPin(t *testing.T) {
+func TestGrokChatOlderMarkerDoesNotReorder(t *testing.T) {
 	origin := &chatCapture{sse: grokChatSSE("from-a", "cipher-a", "sum-a", false)}
 	other := &chatCapture{sse: grokChatSSE("from-b", "cipher-b", "sum-b", false)}
 	upA := httptest.NewServer(origin)
@@ -932,6 +979,81 @@ func TestGrokChatOlderMarkerDoesNotPin(t *testing.T) {
 	if sent := origin.lastBody(); strings.Contains(sent, "cipher-b") || strings.Contains(sent, "rs_out") || strings.Contains(sent, grokbuild.ChatBridgeFormat) ||
 		!strings.Contains(sent, "sum-b") || !strings.Contains(sent, "plain latest") {
 		t.Fatalf("other account did not receive readable history only: %s", sent)
+	}
+}
+
+func TestMixedChatProfilesKeepEachSourceState(t *testing.T) {
+	grokCap := &chatCapture{sse: grokChatSSE("reply-g", "cipher-g", "sum-g", false, "fc_g|call_g|read|{\"path\":\"g\"}")}
+	xaiCap := &xaiCapture{sse: grokChatSSE("reply-x", "cipher-x", "sum-x", false, "fc_x|call_x|list|{\"q\":\"x\"}")}
+	upG := httptest.NewServer(grokCap)
+	t.Cleanup(upG.Close)
+	upX := httptest.NewServer(xaiCap)
+	t.Cleanup(upX.Close)
+	st := newTestStore(t)
+	g := addGrokChatProvider(t, st, "g", "conn-g", "user-g")
+	x := addXAIChatProvider(t, st, "x", "gen-x", "user-x")
+	if err := st.CreateCombo(context.Background(), &domain.Combo{Name: "combo", Strategy: domain.StrategyFailover, Targets: []domain.ComboTarget{
+		{ProviderID: g.ID, UpstreamModel: "grok-4.7", Enabled: true},
+		{ProviderID: x.ID, UpstreamModel: "grok-4.7", Enabled: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	key, err := st.NewAccessKey(context.Background(), "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := startChatProxyTransport(t, st, authRouteTransport{byAuth: map[string]string{
+		"Bearer access-conn-g":               upG.URL,
+		"Bearer " + x.OAuthCreds.AccessToken: upX.URL,
+	}})
+	resp, out := chatPost(t, ts.URL+"/v1/chat/completions", key.Token, `{"model":"combo","stream":true,"messages":[{"role":"user","content":"first"}]}`)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(out, []byte(grokbuild.ChatBridgeFormat)) {
+		t.Fatalf("Grok seed %d %s", resp.StatusCode, out)
+	}
+	grokDetails := extractChatDetails(t, out)
+	if err := st.SetTargetEnabled(context.Background(), comboTargetID(t, st, "combo", g.ID), false); err != nil {
+		t.Fatal(err)
+	}
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, replayBody("combo", grokDetails, "reply-g", `[{"id":"call_g","type":"function","function":{"name":"read","arguments":"{\"path\":\"g\"}"}}]`, true))
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(out, []byte(grokbuild.XAIReplayFormat)) {
+		t.Fatalf("xAI source %d %s", resp.StatusCode, out)
+	}
+	xaiDetails := extractChatDetails(t, out)
+	if xaiCap.count() != 1 {
+		t.Fatalf("xAI source calls=%d", xaiCap.count())
+	}
+	xSent := xaiCap.lastBody()
+	if strings.Contains(xSent, "cipher-g") || strings.Contains(xSent, "rs_out") || strings.Contains(xSent, grokbuild.ChatBridgeFormat) || !strings.Contains(xSent, "sum-g") || !strings.Contains(xSent, "reply-g") {
+		t.Fatalf("Grok state on xAI target: %s", xSent)
+	}
+	if err := st.SetTargetEnabled(context.Background(), comboTargetID(t, st, "combo", g.ID), true); err != nil {
+		t.Fatal(err)
+	}
+	thirdMessages := []any{
+		map[string]any{"role": "user", "content": "first"},
+		map[string]any{"role": "assistant", "content": "reply-g", "tool_calls": []any{map[string]any{"id": "call_g", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"g"}`}}}, "reasoning_details": grokDetails},
+		map[string]any{"role": "tool", "tool_call_id": "call_g", "content": "file text"},
+		map[string]any{"role": "user", "content": "second"},
+		map[string]any{"role": "assistant", "content": "reply-x", "tool_calls": []any{map[string]any{"id": "call_x", "type": "function", "function": map[string]any{"name": "list", "arguments": `{"q":"x"}`}}}, "reasoning_details": xaiDetails},
+		map[string]any{"role": "tool", "tool_call_id": "call_x", "content": "result-x"},
+		map[string]any{"role": "user", "content": "third"},
+	}
+	raw, _ := json.Marshal(map[string]any{"model": "combo", "stream": true, "messages": thirdMessages})
+	beforeG := grokCap.n
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key.Token, string(raw))
+	if resp.StatusCode != http.StatusOK || grokCap.n != beforeG+1 || xaiCap.count() != 1 {
+		t.Fatalf("mixed return %d G=%d X=%d %s", resp.StatusCode, grokCap.n-beforeG, xaiCap.count(), out)
+	}
+	gSent := grokCap.lastBody()
+	for _, want := range []string{"cipher-g", `"id":"rs_out"`, `"id":"fc_g"`, "call_g", "file text", "sum-x", "reply-x", "call_x", "result-x"} {
+		if !strings.Contains(gSent, want) {
+			t.Fatalf("mixed Grok return lost %q: %s", want, gSent)
+		}
+	}
+	for _, banned := range []string{"cipher-x", "fc_x", grokbuild.XAIReplayFormat} {
+		if strings.Contains(gSent, banned) {
+			t.Fatalf("xAI state %q reached Grok: %s", banned, gSent)
+		}
 	}
 }
 

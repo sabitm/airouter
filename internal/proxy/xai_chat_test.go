@@ -325,6 +325,90 @@ func TestXAIChatOlderSourceReplaysFirstTurnOnly(t *testing.T) {
 	}
 }
 
+func TestXAIChatRoundRobinABAPortableRouteFirst(t *testing.T) {
+	aSSE := strings.ReplaceAll(grokChatSSE("reply-a", "cipher-a", "sum-a", false, "fc_a|call_a|read|{\"path\":\"a\"}"), "rs_out", "rs_a")
+	bSSE := strings.ReplaceAll(grokChatSSE("reply-b", "cipher-b", "sum-b", false, "fc_b|call_b|list|{\"q\":\"b\"}"), "rs_out", "rs_b")
+	aCap := &xaiCapture{sse: aSSE}
+	bCap := &xaiCapture{sse: bSSE}
+	upA := httptest.NewServer(aCap)
+	t.Cleanup(upA.Close)
+	upB := httptest.NewServer(bCap)
+	t.Cleanup(upB.Close)
+	st := newTestStore(t)
+	a := addXAIChatProvider(t, st, "a", "gen-a", "user-a")
+	b := addXAIChatProvider(t, st, "b", "gen-b", "user-b")
+	if err := st.CreateCombo(context.Background(), &domain.Combo{Name: "combo", Strategy: domain.StrategyRoundRobin, Targets: []domain.ComboTarget{
+		{ProviderID: a.ID, UpstreamModel: "grok-4.7", Enabled: true},
+		{ProviderID: b.ID, UpstreamModel: "grok-4.7", Enabled: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	key := xaiAccessKey(t, st)
+	ts := startChatProxyTransport(t, st, xaiAuthRouteTransport{
+		"Bearer " + a.OAuthCreds.AccessToken: upA.URL,
+		"Bearer " + b.OAuthCreds.AccessToken: upB.URL,
+	})
+
+	resp, out := chatPost(t, ts.URL+"/v1/chat/completions", key, `{"model":"combo","stream":true,"messages":[{"role":"user","content":"first"}]}`)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(out, []byte(grokbuild.XAIReplayFormat)) || !bytes.Contains(out, []byte("cipher-a")) {
+		t.Fatalf("first source status %d body %s", resp.StatusCode, out)
+	}
+	aDetails := extractChatDetails(t, out)
+	if aCap.count() != 1 || bCap.count() != 0 {
+		t.Fatalf("round-robin seed A=%d B=%d", aCap.count(), bCap.count())
+	}
+
+	second := replayBody("combo", aDetails, "reply-a", `[{"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]`, true)
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key, second)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(out, []byte(grokbuild.XAIReplayFormat)) || !bytes.Contains(out, []byte("cipher-b")) {
+		t.Fatalf("second source status %d body %s", resp.StatusCode, out)
+	}
+	bDetails := extractChatDetails(t, out)
+	if aCap.count() != 1 || bCap.count() != 1 {
+		t.Fatalf("round-robin second A=%d B=%d", aCap.count(), bCap.count())
+	}
+	bSent := bCap.lastBody()
+	for _, banned := range []string{"cipher-a", "rs_a", "fc_a", grokbuild.XAIReplayFormat} {
+		if strings.Contains(bSent, banned) {
+			t.Fatalf("A state %q reached B: %s", banned, bSent)
+		}
+	}
+	for _, want := range []string{"sum-a", "reply-a", "call_a", "file text"} {
+		if !strings.Contains(bSent, want) {
+			t.Fatalf("B lost portable A history %q: %s", want, bSent)
+		}
+	}
+
+	thirdMessages := []any{
+		map[string]any{"role": "user", "content": "first"},
+		map[string]any{"role": "assistant", "content": "reply-a", "tool_calls": []any{map[string]any{"id": "call_a", "type": "function", "function": map[string]any{"name": "read", "arguments": `{"path":"a"}`}}}, "reasoning_details": aDetails},
+		map[string]any{"role": "tool", "tool_call_id": "call_a", "content": "file text"},
+		map[string]any{"role": "user", "content": "second"},
+		map[string]any{"role": "assistant", "content": "reply-b", "tool_calls": []any{map[string]any{"id": "call_b", "type": "function", "function": map[string]any{"name": "list", "arguments": `{"q":"b"}`}}}, "reasoning_details": bDetails},
+		map[string]any{"role": "tool", "tool_call_id": "call_b", "content": "result-b"},
+		map[string]any{"role": "user", "content": "third"},
+	}
+	raw, _ := json.Marshal(map[string]any{"model": "combo", "stream": true, "reasoning_effort": "high", "messages": thirdMessages})
+	resp, out = chatPost(t, ts.URL+"/v1/chat/completions", key, string(raw))
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(out, []byte(grokbuild.XAIReplayFormat)) {
+		t.Fatalf("return source status %d body %s", resp.StatusCode, out)
+	}
+	if aCap.count() != 2 || bCap.count() != 1 {
+		t.Fatalf("round-robin return A=%d B=%d", aCap.count(), bCap.count())
+	}
+	aSent := aCap.lastBody()
+	for _, want := range []string{"cipher-a", `"id":"rs_a"`, `"id":"fc_a"`, "call_a", "file text", "sum-b", "reply-b", "call_b", "result-b"} {
+		if !strings.Contains(aSent, want) {
+			t.Fatalf("A return lost %q: %s", want, aSent)
+		}
+	}
+	for _, banned := range []string{"cipher-b", "rs_b", "fc_b", grokbuild.XAIReplayFormat} {
+		if strings.Contains(aSent, banned) {
+			t.Fatalf("B state %q reached A: %s", banned, aSent)
+		}
+	}
+}
+
 func TestXAIChatCacheAffinityIsScopedAndStable(t *testing.T) {
 	cap := &xaiCapture{sse: xaiPlainSSE("ok")}
 	up := httptest.NewServer(cap)
@@ -473,8 +557,8 @@ func TestXAIChatRedirectAndFailoverStripBoundary(t *testing.T) {
 	key := xaiAccessKey(t, st)
 	ts := startChatProxyTransport(t, st, xaiRouteTransport{base: originSrv.URL})
 	// The transport always targets origin; use per-call routing by body auth is
-	// unnecessary here because the pinned target is A and failover B must be sent
-	// to B without replay bytes.
+	// unnecessary here because the configured first target is A and failover B
+	// must be sent to B without replay bytes.
 	resp, out := chatPost(t, ts.URL+"/v1/chat/completions", key, `{"model":"combo","stream":true,"messages":[{"role":"user","content":"first"}]}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatal(resp.StatusCode, string(out))
@@ -791,6 +875,72 @@ func TestXAIChatPiAdapterLoop(t *testing.T) {
 	}
 }
 
+func TestXAIChatPiRoundRobinABARouteFirst(t *testing.T) {
+	adapter := os.Getenv("AIROUTER_TEST_PI_CHAT_ADAPTER")
+	if adapter == "" {
+		t.Skip("AIROUTER_TEST_PI_CHAT_ADAPTER is not set")
+	}
+	if _, err := os.Stat(adapter); err != nil {
+		t.Skip("Pi chat adapter is not available")
+	}
+	aSSE := strings.ReplaceAll(grokChatSSE("reply-a", "cipher-a", "sum-a", false, "fc_a|call_a|read|{\"path\":\"a\"}"), "rs_out", "rs_a")
+	bSSE := strings.ReplaceAll(grokChatSSE("reply-b", "cipher-b", "sum-b", false, "fc_b|call_b|list|{\"q\":\"b\"}"), "rs_out", "rs_b")
+	aCap := &xaiCapture{sse: aSSE}
+	bCap := &xaiCapture{sse: bSSE}
+	upA := httptest.NewServer(aCap)
+	t.Cleanup(upA.Close)
+	upB := httptest.NewServer(bCap)
+	t.Cleanup(upB.Close)
+	st := newTestStore(t)
+	a := addXAIChatProvider(t, st, "a", "gen-a", "user-a")
+	b := addXAIChatProvider(t, st, "b", "gen-b", "user-b")
+	if err := st.CreateCombo(context.Background(), &domain.Combo{Name: "combo", Strategy: domain.StrategyRoundRobin, Targets: []domain.ComboTarget{
+		{ProviderID: a.ID, UpstreamModel: "grok-4.7", Enabled: true},
+		{ProviderID: b.ID, UpstreamModel: "grok-4.7", Enabled: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	key := xaiAccessKey(t, st)
+	ts := startChatProxyTransport(t, st, xaiAuthRouteTransport{
+		"Bearer " + a.OAuthCreds.AccessToken: upA.URL,
+		"Bearer " + b.OAuthCreds.AccessToken: upB.URL,
+	})
+	script := filepath.Join(t.TempDir(), "pi-xai-rr.mjs")
+	if err := os.WriteFile(script, []byte(piXAIChatRoundRobinScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("node", script, ts.URL, key, adapter)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("pi-xai-rr-ok")) {
+		t.Fatalf("pi round-robin: %v %s A=%d B=%d", err, out, aCap.count(), bCap.count())
+	}
+	if aCap.count() != 2 || bCap.count() != 1 {
+		t.Fatalf("Pi round-robin order A=%d B=%d", aCap.count(), bCap.count())
+	}
+	bSent := bCap.lastBody()
+	for _, banned := range []string{"cipher-a", "rs_a", "fc_a", grokbuild.XAIReplayFormat} {
+		if strings.Contains(bSent, banned) {
+			t.Fatalf("Pi sent A state %q to B: %s", banned, bSent)
+		}
+	}
+	for _, want := range []string{"sum-a", "reply-a", "call_a", "file text"} {
+		if !strings.Contains(bSent, want) {
+			t.Fatalf("Pi B lost portable A history %q: %s", want, bSent)
+		}
+	}
+	aSent := aCap.lastBody()
+	for _, want := range []string{"cipher-a", `"id":"rs_a"`, `"id":"fc_a"`, "call_a", "file text", "sum-b", "reply-b", "call_b", "result-b"} {
+		if !strings.Contains(aSent, want) {
+			t.Fatalf("Pi A return lost %q: %s", want, aSent)
+		}
+	}
+	for _, banned := range []string{"cipher-b", "rs_b", "fc_b", grokbuild.XAIReplayFormat} {
+		if strings.Contains(aSent, banned) {
+			t.Fatalf("Pi sent B state %q to A: %s", banned, aSent)
+		}
+	}
+}
+
 const piXAIChatLoopScript = `import { pathToFileURL } from "node:url";
 const { stream } = await import(pathToFileURL(process.argv[4]).href);
 const base = process.argv[2];
@@ -813,6 +963,41 @@ for await (const ev of second) {
   if (ev.type === "error") throw new Error(ev.error?.errorMessage || "second stream error");
 }
 console.log("pi-xai-loop-ok");
+`
+
+const piXAIChatRoundRobinScript = `import { pathToFileURL } from "node:url";
+const { stream } = await import(pathToFileURL(process.argv[4]).href);
+const base = process.argv[2];
+const token = process.argv[3];
+const fetchImpl = async (url, init) => fetch(url, init);
+const model = { id: "combo", api: "openai-completions", provider: "custom-airouter", baseUrl: base + "/v1", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 };
+const context = { systemPrompt: "be brief", messages: [{ role: "user", content: "first", timestamp: 1 }], tools: [{ name: "read", description: "read", parameters: { type: "object", properties: { path: { type: "string" } } } }, { name: "list", description: "list", parameters: { type: "object", properties: { q: { type: "string" } } } }] };
+const take = async () => {
+  let message;
+  const s = stream(model, context, { apiKey: token, fetch: fetchImpl });
+  for await (const ev of s) {
+    if (ev.type === "done") message = ev.message;
+    if (ev.type === "error") throw new Error(ev.error.errorMessage || "stream error");
+  }
+  return message;
+};
+const signature = (message) => message.content.find((b) => b.type === "thinking")?.thinkingSignature || "";
+const appendTurn = (message, label, ts) => {
+  const sig = signature(message);
+  if (!sig.includes(label) || !sig.includes("airouter-xai-v1")) throw new Error("missing " + label + " bridge");
+  context.messages.push(message);
+  const call = message.content.find((b) => b.type === "toolCall");
+  if (call) context.messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: label === "cipher-a" ? "file text" : "result-b" }], timestamp: ts });
+};
+const first = await take();
+appendTurn(first, "cipher-a", 2);
+context.messages.push({ role: "user", content: "second", timestamp: 3 });
+const second = await take();
+appendTurn(second, "cipher-b", 4);
+context.messages.push({ role: "user", content: "third", timestamp: 5 });
+const third = await take();
+if (!signature(third).includes("cipher-a")) throw new Error("third reply missing A bridge");
+console.log("pi-xai-rr-ok");
 `
 
 // xaiSSEUsage rewrites the fixed usage object emitted by grokChatSSE.
@@ -904,7 +1089,7 @@ func xaiUnaryToolResponse() string {
 		`"usage":{"input_tokens":20,"output_tokens":6,"input_tokens_details":{"cached_tokens":9,"cache_write_tokens":3}}}`
 }
 
-func TestXAIChatLiveRowChangeDeclinesPinnedReplay(t *testing.T) {
+func TestXAIChatLiveRowChangeDeclinesReplay(t *testing.T) {
 	origin := &xaiCapture{sse: grokChatSSE("one", "cipher-1", "sum-1", false, "fc_1|call_1|read|{}")}
 	originSrv := httptest.NewServer(origin)
 	t.Cleanup(originSrv.Close)
@@ -1319,7 +1504,7 @@ func TestXAIChatCacheIgnoresStandaloneRequestID(t *testing.T) {
 	}
 }
 
-func TestXAIChatLiveCredentialMismatchDeclinesPinnedReplay(t *testing.T) {
+func TestXAIChatLiveCredentialMismatchDeclinesReplay(t *testing.T) {
 	origin := &xaiCapture{sse: grokChatSSE("one", "cipher-1", "sum-1", false)}
 	originSrv := httptest.NewServer(origin)
 	t.Cleanup(originSrv.Close)
