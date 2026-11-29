@@ -1,0 +1,1133 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "pyte>=0.8",
+# ]
+# ///
+"""
+ptyx - a tiny PTY session helper for AI agents.
+
+It starts a command under a real pseudo-terminal, keeps the output in files,
+and exposes a small Unix-socket control protocol so another process (an AI
+agent, a test harness, a human) can:
+
+  * spawn an interactive CLI/TUI
+  * send text and special keys
+  * read a cleaned text snapshot of recent output
+  * wait/expect output patterns
+  * resize the terminal
+  * send signals and shut the session down
+
+Optionally, a target can be launched with a mitmx/mitmproxy session already
+running, so the PTY target's traffic is proxied and captured by mitmx.
+
+Stdlib + pyte (for the VT screen model), declared in the PEP 723 block
+above and provisioned automatically by uv. Run `./ptyx` or
+`uv run --script ./ptyx`. Linux/Unix oriented.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import pty
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import fcntl
+import termios
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence
+
+APP = "ptyx"
+DEFAULT_ROWS = 24
+DEFAULT_COLS = 100
+MAX_BUFFER_BYTES = 2_000_000
+MAX_CLEAN_CHARS = 300_000
+
+KEYS: dict[str, bytes] = {
+    "enter": b"\r",
+    "return": b"\r",
+    "tab": b"\t",
+    "shift-tab": b"\x1b[Z",
+    "esc": b"\x1b",
+    "escape": b"\x1b",
+    "space": b" ",
+    "backspace": b"\x7f",
+    "delete": b"\x1b[3~",
+    "up": b"\x1b[A",
+    "down": b"\x1b[B",
+    "right": b"\x1b[C",
+    "left": b"\x1b[D",
+    "home": b"\x1b[H",
+    "end": b"\x1b[F",
+    "pageup": b"\x1b[5~",
+    "pagedown": b"\x1b[6~",
+    "ctrl-a": b"\x01",
+    "ctrl-c": b"\x03",
+    "ctrl-d": b"\x04",
+    "ctrl-e": b"\x05",
+    "ctrl-k": b"\x0b",
+    "ctrl-l": b"\x0c",
+    "ctrl-r": b"\x12",
+    "ctrl-u": b"\x15",
+    "ctrl-z": b"\x1a",
+    "f1": b"\x1bOP",
+    "f2": b"\x1bOQ",
+    "f3": b"\x1bOR",
+    "f4": b"\x1bOS",
+    "f5": b"\x1b[15~",
+    "f6": b"\x1b[17~",
+    "f7": b"\x1b[18~",
+    "f8": b"\x1b[19~",
+    "f9": b"\x1b[20~",
+    "f10": b"\x1b[21~",
+    "f11": b"\x1b[23~",
+    "f12": b"\x1b[24~",
+}
+
+SIGNALS: dict[str, int] = {
+    "HUP": signal.SIGHUP,
+    "INT": signal.SIGINT,
+    "TERM": signal.SIGTERM,
+    "KILL": signal.SIGKILL,
+    "QUIT": signal.SIGQUIT,
+    "WINCH": signal.SIGWINCH,
+    "CONT": signal.SIGCONT,
+    "STOP": signal.SIGSTOP,
+    "USR1": signal.SIGUSR1,
+    "USR2": signal.SIGUSR2,
+}
+
+
+class PtyxError(RuntimeError):
+    pass
+
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+def state_home() -> Path:
+    raw = os.environ.get("XDG_STATE_HOME")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".local" / "state"
+
+
+def sessions_root() -> Path:
+    return state_home() / APP / "sessions"
+
+
+def sanitize_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", name.strip())
+    return cleaned.strip("-") or "session"
+
+
+def default_session_name() -> str:
+    return time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+
+
+def socket_path_for(session_dir: Path) -> Path:
+    candidate = session_dir / "ptyx.sock"
+    if len(str(candidate)) < 100:
+        return candidate
+    digest = hashlib.sha1(str(session_dir).encode()).hexdigest()[:12]
+    return Path("/tmp") / f"ptyx-{digest}.sock"
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def resolve_session_dir(name_or_dir: str) -> Path:
+    path = Path(name_or_dir).expanduser()
+    if path.exists() and path.is_dir():
+        return path
+    candidate = sessions_root() / sanitize_name(name_or_dir)
+    if candidate.exists():
+        return candidate
+    raise PtyxError(f"session not found: {name_or_dir}")
+
+
+def session_json_path(session_dir: Path) -> Path:
+    return session_dir / "session.json"
+
+
+def load_session_info(session_dir: Path) -> dict:
+    path = session_json_path(session_dir)
+    if not path.exists():
+        raise PtyxError(f"missing session.json in {session_dir}")
+    return read_json(path)
+
+
+def send_request(session_dir: Path, request: dict, timeout: float = 10.0) -> dict:
+    info = load_session_info(session_dir)
+    sock_path = Path(info["socket_path"])
+    if not sock_path.exists():
+        raise PtyxError(f"session socket is gone: {sock_path}")
+    payload = (json.dumps(request) + "\n").encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout)
+        client.connect(str(sock_path))
+        client.sendall(payload)
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    if not data:
+        raise PtyxError("empty response from ptyx daemon")
+    response = json.loads(data.decode())
+    if not response.get("ok", False):
+        raise PtyxError(response.get("error", "ptyx daemon request failed"))
+    return response
+
+
+def strip_remainder(cmd: Sequence[str]) -> list[str]:
+    result = list(cmd)
+    if result and result[0] == "--":
+        result = result[1:]
+    if not result:
+        raise PtyxError("missing command. Example: ptyx spawn --name demo -- bash -i")
+    return result
+
+
+def parse_env(items: Sequence[str]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise PtyxError(f"--env expects KEY=VAL, got: {item}")
+        key, value = item.split("=", 1)
+        if not key:
+            raise PtyxError(f"--env expects KEY=VAL, got: {item}")
+        env[key] = value
+    return env
+
+
+class AnsiStripper:
+    """Best-effort ANSI/VT escape stripper for agent-readable snapshots.
+
+    The raw PTY bytes are preserved in raw.log; this cleaned view is only a
+    convenience for expect/read operations.
+    """
+
+    _csi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    _osc = re.compile(r"\x1b\].*?(?:\x07|\x1b\\)", re.DOTALL)
+    _st_string = re.compile(r"\x1b[P_X^].*?(?:\x1b\\|\x07)", re.DOTALL)
+    _simple = re.compile(r"\x1b\([0-9A-B]|\x1b\)[0-9A-B]|\x1b#[0-9]|\x1b[=>M78c]")
+    _trailing_partial = re.compile(r"(\x1b(\[[0-9;?]*|\][^\x07\x1b]*|[P_X^][^\x1b]*|\([^0-9A-B]?|\)[^0-9A-B]?|#[0-9]?)?)$")
+
+    def __init__(self) -> None:
+        self.pending = ""
+
+    def feed(self, text: str) -> str:
+        data = self.pending + text
+        match = self._trailing_partial.search(data)
+        if match:
+            self.pending = match.group(1)
+            data = data[: match.start(1)]
+        else:
+            self.pending = ""
+        data = self._osc.sub("", data)
+        data = self._st_string.sub("", data)
+        data = self._csi.sub("", data)
+        data = self._simple.sub("", data)
+        data = data.replace("\r\n", "\n").replace("\r", "\n")
+        # Keep tabs/newlines; drop other C0 controls.
+        data = "".join(ch for ch in data if ch == "\n" or ch == "\t" or ord(ch) >= 32)
+        return data
+
+
+@dataclass
+class MitmxHandle:
+    proc: subprocess.Popen[str]
+    info: dict
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+
+class PtyDaemon:
+    def __init__(self, session_dir: Path):
+        self.session_dir = session_dir
+        self.launch_path = session_dir / "launch.json"
+        self.launch = read_json(self.launch_path)
+        self.name = self.launch["name"]
+        self.cmd = self.launch["cmd"]
+        self.cwd = self.launch.get("cwd") or os.getcwd()
+        self.rows = int(self.launch.get("rows") or DEFAULT_ROWS)
+        self.cols = int(self.launch.get("cols") or DEFAULT_COLS)
+        self.extra_env = dict(self.launch.get("env") or {})
+        self.socket_path = Path(self.launch["socket_path"])
+        self.raw_path = session_dir / "raw.log"
+        self.clean_path = session_dir / "clean.log"
+        self.events_path = session_dir / "events.jsonl"
+        self.session_path = session_json_path(session_dir)
+        self.listener: Optional[socket.socket] = None
+        self.master_fd: Optional[int] = None
+        self.target_pid: Optional[int] = None
+        self.target_exit_code: Optional[int] = None
+        self.target_running = False
+        self.shutdown_requested = False
+        self.force_shutdown = False
+        self.mitmx: Optional[MitmxHandle] = None
+        self.mitmx_info: Optional[dict] = None
+        self.raw_buffer = bytearray()
+        self.clean_buffer = ""
+        self.stripper = AnsiStripper()
+        self._pyte_screen = None
+        self._pyte_stream = None
+        self._pyte_error: Optional[str] = None
+        self._init_pyte()
+        self.started_at = time.time()
+        self.ended_at: Optional[float] = None
+        self.status = "starting"
+        self._raw_file = None
+        self._clean_file = None
+        self._events_file = None
+
+    # ---------- session bookkeeping ----------
+    def session_info(self) -> dict:
+        return {
+            "app": APP,
+            "name": self.name,
+            "status": self.status,
+            "session_dir": str(self.session_dir),
+            "socket_path": str(self.socket_path),
+            "daemon_pid": os.getpid(),
+            "target_pid": self.target_pid,
+            "target_running": self.target_running,
+            "target_exit_code": self.target_exit_code,
+            "cmd": self.cmd,
+            "cwd": self.cwd,
+            "rows": self.rows,
+            "cols": self.cols,
+            "raw_log": str(self.raw_path),
+            "clean_log": str(self.clean_path),
+            "events": str(self.events_path),
+            "screen_available": self._pyte_screen is not None,
+            "screen_error": self._pyte_error,
+            "mitmx": self.mitmx_info,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+        }
+
+    def write_session(self) -> None:
+        atomic_write_json(self.session_path, self.session_info())
+
+    def event(self, kind: str, **data: object) -> None:
+        record = {"ts": time.time(), "event": kind, **data}
+        if self._events_file is not None:
+            self._events_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._events_file.flush()
+
+    # ---------- terminal screen model ----------
+    def _init_pyte(self) -> None:
+        try:
+            import pyte  # type: ignore
+
+            self._pyte_screen = pyte.Screen(self.cols, self.rows)
+            self._pyte_stream = pyte.ByteStream(self._pyte_screen)
+            self._pyte_error = None
+        except Exception as exc:  # noqa: BLE001 - pyte is optional
+            self._pyte_screen = None
+            self._pyte_stream = None
+            self._pyte_error = str(exc)
+
+    def _feed_pyte(self, data: bytes) -> None:
+        if self._pyte_stream is None:
+            return
+        try:
+            self._pyte_stream.feed(data)
+        except Exception as exc:  # noqa: BLE001 - fall back to cleaned text
+            self._pyte_error = str(exc)
+            self._pyte_screen = None
+            self._pyte_stream = None
+
+    def screen_text(self) -> Optional[str]:
+        if self._pyte_screen is None:
+            return None
+        return "\n".join(line.rstrip() for line in self._pyte_screen.display).strip("\n")
+
+    # ---------- mitmx ----------
+    def find_mitmx(self) -> str:
+        configured = (self.launch.get("mitmx") or {}).get("path")
+        if configured:
+            return str(Path(configured).expanduser())
+        sibling = Path(__file__).resolve().with_name("mitmx")
+        if sibling.exists():
+            return str(sibling)
+        found = os.environ.get("MITMX") or shutil_which("mitmx")
+        if found:
+            return found
+        raise PtyxError("mitmx requested, but mitmx executable was not found")
+
+    def start_mitmx_if_requested(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env.update(self.extra_env)
+        config = self.launch.get("mitmx") or {}
+        if not config.get("enabled"):
+            return env
+
+        mitmx_path = self.find_mitmx()
+        mitmx_name = config.get("name") or f"{self.name}-mitm"
+        cmd = [mitmx_path, "serve", "--json", "--name", str(mitmx_name)]
+        if config.get("port"):
+            cmd += ["--port", str(config["port"])]
+        for script in config.get("scripts") or []:
+            cmd += ["-s", str(script)]
+        for item in config.get("sets") or []:
+            cmd += ["--set", str(item)]
+        for item in config.get("extra_args") or []:
+            cmd += ["--extra-arg", str(item)]
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        # mitmx serve prints one JSON line after mitmdump is ready.
+        ready, _, _ = select.select([proc.stdout], [], [], 30)
+        if not ready:
+            stderr = ""
+            try:
+                proc.terminate()
+                _, stderr = proc.communicate(timeout=5)
+            except Exception:
+                pass
+            raise PtyxError(f"mitmx serve did not become ready. stderr: {stderr[-2000:]}")
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read() if proc.stderr else ""
+            raise PtyxError(f"mitmx serve exited before printing session JSON. stderr: {stderr[-2000:]}")
+        info = json.loads(line)
+        self.mitmx = MitmxHandle(proc=proc, info=info)
+        self.mitmx_info = info
+        env.update(proxy_env_from_mitmx(info))
+        env["PTYX_MITMX_SESSION_DIR"] = str(info.get("session_dir", ""))
+        env["PTYX_MITMX_PROXY_URL"] = str(info.get("proxy_url", ""))
+        return env
+
+    def stop_mitmx(self) -> None:
+        if self.mitmx is not None:
+            try:
+                self.mitmx.stop()
+                self.event("mitmx_stopped")
+            finally:
+                self.mitmx = None
+
+    # ---------- PTY target ----------
+    def set_winsize(self, fd: int, rows: int, cols: int) -> None:
+        winsize = struct.pack("HHHH", rows, cols, 0, 0)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+
+    def spawn_target(self, env: dict[str, str]) -> None:
+        env = env.copy()
+        env.setdefault("TERM", "xterm-256color")
+        env["COLUMNS"] = str(self.cols)
+        env["LINES"] = str(self.rows)
+        env["PTYX_SESSION_DIR"] = str(self.session_dir)
+        env["PTYX_SESSION_NAME"] = self.name
+
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            # Child: pty.fork has already set up the controlling terminal.
+            try:
+                os.chdir(self.cwd)
+                os.execvpe(self.cmd[0], self.cmd, env)
+            except Exception as exc:  # noqa: BLE001 - child must report then die
+                try:
+                    os.write(2, f"ptyx: exec failed: {exc}\n".encode())
+                finally:
+                    os._exit(127)
+        self.target_pid = pid
+        self.master_fd = master_fd
+        self.target_running = True
+        os.set_blocking(master_fd, False)
+        self.set_winsize(master_fd, self.rows, self.cols)
+        self.event("target_started", pid=pid, cmd=self.cmd)
+
+    def append_output(self, data: bytes) -> None:
+        if not data:
+            return
+        if self._raw_file is not None:
+            self._raw_file.write(data)
+            self._raw_file.flush()
+        self.raw_buffer.extend(data)
+        if len(self.raw_buffer) > MAX_BUFFER_BYTES:
+            del self.raw_buffer[: len(self.raw_buffer) - MAX_BUFFER_BYTES]
+        self._feed_pyte(data)
+        text = data.decode("utf-8", errors="replace")
+        cleaned = self.stripper.feed(text)
+        if cleaned:
+            self.clean_buffer += cleaned
+            if len(self.clean_buffer) > MAX_CLEAN_CHARS:
+                self.clean_buffer = self.clean_buffer[-MAX_CLEAN_CHARS:]
+            if self._clean_file is not None:
+                self._clean_file.write(cleaned)
+                self._clean_file.flush()
+
+    def check_target(self) -> None:
+        if not self.target_running or self.target_pid is None:
+            return
+        pid, status = os.waitpid(self.target_pid, os.WNOHANG)
+        if pid == 0:
+            return
+        self.target_running = False
+        self.ended_at = time.time()
+        if os.WIFEXITED(status):
+            self.target_exit_code = os.WEXITSTATUS(status)
+        elif os.WIFSIGNALED(status):
+            self.target_exit_code = 128 + os.WTERMSIG(status)
+        else:
+            self.target_exit_code = status
+        self.status = "exited"
+        self.event("target_exited", exit_code=self.target_exit_code)
+        # The proxy is only needed while the target is alive. Stop it so
+        # mitmx flushes flows/HAR and releases the port, but keep this daemon
+        # alive so the agent can still read the final screen/output.
+        self.stop_mitmx()
+        self.write_session()
+
+    def terminate_target(self, force: bool = False) -> None:
+        if self.target_pid is None:
+            return
+        if self.target_running:
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            try:
+                os.killpg(self.target_pid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                try:
+                    os.kill(self.target_pid, sig)
+                except ProcessLookupError:
+                    pass
+            deadline = time.time() + (1 if force else 4)
+            while time.time() < deadline and self.target_running:
+                self.check_target()
+                if self.target_running:
+                    time.sleep(0.05)
+            if self.target_running and not force:
+                self.terminate_target(force=True)
+                return
+        self.check_target()
+
+    # ---------- control socket ----------
+    def bind_listener(self) -> None:
+        if self.socket_path.exists():
+            self.socket_path.unlink()
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(self.socket_path))
+        listener.listen(16)
+        listener.setblocking(False)
+        self.listener = listener
+
+    def handle_request(self, request: dict) -> dict:
+        op = request.get("op")
+        if op == "status":
+            return {"ok": True, **self.session_info()}
+        if op == "write":
+            data = base64.b64decode(request.get("data_b64", ""))
+            if self.master_fd is None or not self.target_running:
+                raise PtyxError("target is not running")
+            written = os.write(self.master_fd, data)
+            self.event("input", bytes=written)
+            return {"ok": True, "bytes_written": written}
+        if op == "read":
+            tail_chars = int(request.get("tail_chars", 12000))
+            result: dict[str, object] = {
+                "ok": True,
+                "text": self.clean_buffer[-tail_chars:],
+                "status": self.status,
+                "target_running": self.target_running,
+                "target_exit_code": self.target_exit_code,
+                "screen_available": self._pyte_screen is not None,
+                "screen_error": self._pyte_error,
+            }
+            if request.get("screen"):
+                screen = self.screen_text()
+                if screen is not None:
+                    result["screen"] = screen
+            if request.get("raw"):
+                tail_bytes = int(request.get("tail_bytes", 65536))
+                result["raw_b64"] = base64.b64encode(bytes(self.raw_buffer[-tail_bytes:])).decode()
+            return result
+        if op == "resize":
+            rows = int(request.get("rows", self.rows))
+            cols = int(request.get("cols", self.cols))
+            self.rows, self.cols = rows, cols
+            if self.master_fd is not None:
+                self.set_winsize(self.master_fd, rows, cols)
+            if self._pyte_screen is not None:
+                try:
+                    self._pyte_screen.resize(lines=rows, columns=cols)
+                except Exception as exc:  # noqa: BLE001
+                    self._pyte_error = str(exc)
+            if self.target_pid is not None and self.target_running:
+                try:
+                    os.killpg(self.target_pid, signal.SIGWINCH)
+                except ProcessLookupError:
+                    pass
+            self.event("resize", rows=rows, cols=cols)
+            self.write_session()
+            return {"ok": True, "rows": rows, "cols": cols}
+        if op == "signal":
+            name = str(request.get("sig", "INT")).upper().removeprefix("SIG")
+            if name not in SIGNALS:
+                raise PtyxError(f"unknown signal: {name}")
+            if self.target_pid is None:
+                raise PtyxError("target has no pid")
+            try:
+                os.killpg(self.target_pid, SIGNALS[name])
+            except ProcessLookupError:
+                pass
+            self.event("signal", sig=name)
+            return {"ok": True, "sig": name}
+        if op == "shutdown":
+            self.force_shutdown = bool(request.get("force", False))
+            self.shutdown_requested = True
+            return {"ok": True, "shutting_down": True}
+        raise PtyxError(f"unknown op: {op}")
+
+    def handle_client(self, conn: socket.socket) -> None:
+        conn.settimeout(5)
+        data = b""
+        while not data.endswith(b"\n") and len(data) < 1_000_000:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            return
+        try:
+            request = json.loads(data.decode())
+            response = self.handle_request(request)
+        except Exception as exc:  # noqa: BLE001 - return errors to the client
+            response = {"ok": False, "error": str(exc)}
+        conn.sendall((json.dumps(response) + "\n").encode())
+
+    # ---------- lifecycle ----------
+    def run(self) -> int:
+        old_umask = os.umask(0o077)
+        try:
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            self.bind_listener()
+            self._raw_file = open(self.raw_path, "ab")
+            self._clean_file = open(self.clean_path, "a", encoding="utf-8")
+            self._events_file = open(self.events_path, "a", encoding="utf-8")
+            self.write_session()
+            self.event("daemon_started")
+
+            def _shutdown_signal(signum, frame):  # noqa: ARG001
+                self.shutdown_requested = True
+
+            signal.signal(signal.SIGTERM, _shutdown_signal)
+            signal.signal(signal.SIGINT, _shutdown_signal)
+
+            target_env = self.start_mitmx_if_requested()
+            self.spawn_target(target_env)
+            self.status = "running"
+            self.write_session()
+            self.event("session_running")
+
+            assert self.listener is not None
+            assert self.master_fd is not None
+            while True:
+                if self.shutdown_requested:
+                    break
+                read_fds: list[int | socket.socket] = [self.listener, self.master_fd]
+                readable, _, _ = select.select(read_fds, [], [], 0.1)
+                for fd in readable:
+                    if fd is self.listener:
+                        try:
+                            conn, _ = self.listener.accept()
+                        except BlockingIOError:
+                            continue
+                        with conn:
+                            self.handle_client(conn)
+                    elif fd == self.master_fd:
+                        try:
+                            data = os.read(self.master_fd, 65536)
+                        except BlockingIOError:
+                            data = b""
+                        except OSError:
+                            data = b""
+                        if data:
+                            self.append_output(data)
+                        else:
+                            self.check_target()
+                            # Avoid a busy loop on EOF while keeping the
+                            # daemon available for final reads.
+                            time.sleep(0.05)
+                self.check_target()
+
+            self.terminate_target(force=self.force_shutdown)
+            self.stop_mitmx()
+            if self.status != "exited":
+                self.status = "killed" if self.shutdown_requested else self.status
+            self.ended_at = self.ended_at or time.time()
+            self.event("daemon_stopped", status=self.status)
+            self.write_session()
+            return 0
+        except Exception as exc:  # noqa: BLE001 - persist failure for the spawner
+            self.status = "failed"
+            self.ended_at = time.time()
+            try:
+                self.event("daemon_failed", error=str(exc))
+                self.write_session()
+                with open(self.session_dir / "error.txt", "a", encoding="utf-8") as f:
+                    f.write(str(exc) + "\n")
+            finally:
+                try:
+                    self.terminate_target(force=True)
+                except Exception:
+                    pass
+                try:
+                    self.stop_mitmx()
+                except Exception:
+                    pass
+            return 1
+        finally:
+            try:
+                if self.listener is not None:
+                    self.listener.close()
+                if self.socket_path.exists():
+                    self.socket_path.unlink()
+            except Exception:
+                pass
+            for handle in [self._raw_file, self._clean_file, self._events_file]:
+                try:
+                    if handle is not None:
+                        handle.close()
+                except Exception:
+                    pass
+            os.umask(old_umask)
+
+
+def shutil_which(name: str) -> Optional[str]:
+    # Small wrapper to keep imports at the top tidy and make intent explicit.
+    import shutil
+
+    return shutil.which(name)
+
+
+def proxy_env_from_mitmx(info: dict) -> dict[str, str]:
+    proxy_url = str(info.get("proxy_url", ""))
+    ca_cert = str(info.get("ca_cert", ""))
+    env: dict[str, str] = {}
+    for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]:
+        env[key] = proxy_url
+    no_proxy_parts = ["localhost", "127.0.0.1", "::1"]
+    env["no_proxy"] = ",".join(no_proxy_parts)
+    env["NO_PROXY"] = env["no_proxy"]
+    for key in [
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "GIT_SSL_CAINFO",
+        "PIP_CERT",
+    ]:
+        env[key] = ca_cert
+    env["MITMX_PROXY_URL"] = proxy_url
+    env["MITMX_CA_CERT"] = ca_cert
+    env["MITMX_SESSION_DIR"] = str(info.get("session_dir", ""))
+    env["MITMX_FLOWS_JSONL"] = str(info.get("flows_jsonl", ""))
+    if info.get("flows_har"):
+        env["MITMX_FLOWS_HAR"] = str(info.get("flows_har"))
+    return env
+
+
+# ---------- CLI commands ----------
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    cmd = strip_remainder(args.cmd)
+    name = sanitize_name(args.name or default_session_name())
+    session_dir = sessions_root() / name
+    if session_dir.exists() and (session_dir / "session.json").exists():
+        existing = load_session_info(session_dir)
+        if existing.get("status") in {"starting", "running"}:
+            raise PtyxError(f"session already exists and is active: {name}")
+    session_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(session_dir, 0o700)
+    sock_path = socket_path_for(session_dir)
+    launch = {
+        "name": name,
+        "cmd": cmd,
+        "cwd": str(Path(args.cwd).expanduser()) if args.cwd else os.getcwd(),
+        "rows": args.rows,
+        "cols": args.cols,
+        "env": parse_env(args.env or []),
+        "socket_path": str(sock_path),
+        "mitmx": {
+            "enabled": bool(args.mitmx),
+            "path": args.mitmx_path,
+            "name": args.mitmx_name,
+            "port": args.mitmx_port,
+            "scripts": list(args.mitmx_script or []),
+            "sets": list(args.mitmx_set or []),
+            "extra_args": list(args.mitmx_extra_arg or []),
+        },
+        "created_at": time.time(),
+    }
+    atomic_write_json(session_dir / "launch.json", launch)
+    daemon_log = open(session_dir / "daemon.log", "ab")
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "__daemon", str(session_dir)],
+        stdin=subprocess.DEVNULL,
+        stdout=daemon_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    daemon_log.close()
+    (session_dir / "daemon.pid").write_text(str(proc.pid) + "\n", encoding="utf-8")
+
+    deadline = time.time() + 35
+    last_info: dict = {}
+    while time.time() < deadline:
+        info_path = session_json_path(session_dir)
+        if info_path.exists():
+            try:
+                last_info = read_json(info_path)
+            except json.JSONDecodeError:
+                last_info = {}
+            if last_info.get("status") in {"running", "exited", "failed"}:
+                break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    if last_info.get("status") not in {"running", "exited"}:
+        log_tail = ""
+        log_path = session_dir / "daemon.log"
+        if log_path.exists():
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+        error_path = session_dir / "error.txt"
+        if error_path.exists():
+            log_tail += "\n" + error_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+        raise PtyxError(f"ptyx daemon did not start cleanly. Log tail:\n{log_tail}")
+    print(json.dumps(last_info, indent=2))
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:  # noqa: ARG001
+    root = sessions_root()
+    sessions = []
+    if root.exists():
+        for child in sorted(root.iterdir()):
+            info_path = session_json_path(child)
+            if info_path.exists():
+                try:
+                    info = read_json(info_path)
+                except Exception:
+                    continue
+                sessions.append(
+                    {
+                        "name": info.get("name"),
+                        "status": info.get("status"),
+                        "target_pid": info.get("target_pid"),
+                        "target_running": info.get("target_running"),
+                        "session_dir": info.get("session_dir"),
+                        "cmd": info.get("cmd"),
+                    }
+                )
+    print(json.dumps(sessions, indent=2))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    try:
+        response = send_request(session_dir, {"op": "status"}, timeout=3)
+        print(json.dumps(response, indent=2))
+    except Exception:
+        info = load_session_info(session_dir)
+        info["daemon_reachable"] = False
+        print(json.dumps(info, indent=2))
+    return 0
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    if args.stdin:
+        data = sys.stdin.buffer.read()
+    else:
+        data = (args.text or "").encode()
+    if args.enter:
+        data += b"\r"
+    response = send_request(session_dir, {"op": "write", "data_b64": base64.b64encode(data).decode()})
+    if args.json:
+        print(json.dumps(response))
+    return 0
+
+
+def cmd_key(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    data = b""
+    for key in args.keys:
+        normalized = key.lower()
+        if normalized not in KEYS:
+            raise PtyxError(f"unknown key: {key}. Known keys: {', '.join(sorted(KEYS))}")
+        data += KEYS[normalized]
+    response = send_request(session_dir, {"op": "write", "data_b64": base64.b64encode(data).decode()})
+    if args.json:
+        print(json.dumps(response))
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    tail_chars = args.chars
+    if args.lines is not None:
+        # Approximation: read a generous tail, then keep the last N lines.
+        response = send_request(
+            session_dir,
+            {
+                "op": "read",
+                "tail_chars": max(tail_chars, args.lines * 500),
+                "raw": args.raw,
+                "tail_bytes": args.bytes,
+                "screen": args.screen,
+            },
+        )
+        if args.screen and response.get("screen") is not None:
+            text = "\n".join(str(response["screen"]).splitlines()[-args.lines :])
+        else:
+            if args.screen:
+                eprint(f"{APP}: screen model unavailable ({response.get('screen_error')}); falling back to cleaned text")
+            text = response.get("text", "")
+            lines = text.splitlines()
+            text = "\n".join(lines[-args.lines :])
+        if args.raw:
+            sys.stdout.buffer.write(base64.b64decode(response.get("raw_b64", "")))
+        else:
+            sys.stdout.write(text)
+            if text and not text.endswith("\n"):
+                sys.stdout.write("\n")
+        return 0
+    response = send_request(
+        session_dir,
+        {"op": "read", "tail_chars": tail_chars, "raw": args.raw, "tail_bytes": args.bytes, "screen": args.screen},
+    )
+    if args.raw:
+        sys.stdout.buffer.write(base64.b64decode(response.get("raw_b64", "")))
+    elif args.screen and response.get("screen") is not None:
+        text = str(response["screen"])
+        sys.stdout.write(text)
+        if text and not text.endswith("\n"):
+            sys.stdout.write("\n")
+    else:
+        if args.screen:
+            eprint(f"{APP}: screen model unavailable ({response.get('screen_error')}); falling back to cleaned text")
+        text = response.get("text", "")
+        sys.stdout.write(text)
+        if text and not text.endswith("\n"):
+            sys.stdout.write("\n")
+    return 0
+
+
+def cmd_expect(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    pattern = args.pattern
+    regex = None if args.fixed else re.compile(pattern)
+    deadline = time.time() + args.timeout
+    last_text = ""
+    while time.time() < deadline:
+        response = send_request(session_dir, {"op": "read", "tail_chars": 200000, "screen": True}, timeout=3)
+        last_text = (response.get("screen", "") + "\n" + response.get("text", "")).strip()
+        if (pattern in last_text) if args.fixed else (regex.search(last_text) is not None):  # type: ignore[union-attr]
+            if args.print_match:
+                match = pattern if args.fixed else regex.search(last_text).group(0)  # type: ignore[union-attr]
+                print(match)
+            return 0
+        if not response.get("target_running") and response.get("status") == "exited":
+            break
+        time.sleep(0.1)
+    raise PtyxError(f"pattern not seen within {args.timeout}s: {pattern!r}. Last output tail:\n{last_text[-2000:]}")
+
+
+def cmd_resize(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    response = send_request(session_dir, {"op": "resize", "rows": args.rows, "cols": args.cols})
+    print(json.dumps(response))
+    return 0
+
+
+def cmd_signal(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    response = send_request(session_dir, {"op": "signal", "sig": args.sig})
+    print(json.dumps(response))
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    deadline = time.time() + args.timeout if args.timeout else None
+    while True:
+        try:
+            response = send_request(session_dir, {"op": "status"}, timeout=3)
+        except Exception:
+            info = load_session_info(session_dir)
+            if info.get("status") in {"exited", "killed", "failed"}:
+                return int(info.get("target_exit_code") or 0)
+            raise
+        if response.get("status") in {"exited", "killed", "failed"}:
+            return int(response.get("target_exit_code") or 0)
+        if deadline is not None and time.time() > deadline:
+            raise PtyxError(f"timed out waiting for session: {args.session}")
+        time.sleep(0.2)
+
+
+def cmd_kill(args: argparse.Namespace) -> int:
+    session_dir = resolve_session_dir(args.session)
+    try:
+        response = send_request(session_dir, {"op": "shutdown", "force": args.force}, timeout=5)
+        print(json.dumps(response))
+    except Exception as exc:
+        # Fall back to killing the daemon process group recorded at spawn.
+        pid_path = session_dir / "daemon.pid"
+        if not pid_path.exists():
+            raise PtyxError(str(exc)) from exc
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        try:
+            os.killpg(pid, signal.SIGKILL if args.force else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        print(json.dumps({"ok": True, "fallback_killed_daemon_pid": pid}))
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    daemon = PtyDaemon(Path(args.session_dir).expanduser())
+    return daemon.run()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=APP, description="Spawn and control PTY/TUI sessions for AI agents.")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("spawn", help="spawn a command under a PTY")
+    p.add_argument("--name", help="session name")
+    p.add_argument("--cwd", help="working directory for the target")
+    p.add_argument("--rows", type=int, default=DEFAULT_ROWS)
+    p.add_argument("--cols", type=int, default=DEFAULT_COLS)
+    p.add_argument("--env", action="append", default=[], help="extra env KEY=VAL; may be repeated")
+    p.add_argument("--mitmx", action="store_true", help="start a mitmx serve session and route the target through it")
+    p.add_argument("--mitmx-path", help="path to mitmx executable (default: sibling ./mitmx or PATH)")
+    p.add_argument("--mitmx-name", help="mitmx session name")
+    p.add_argument("--mitmx-port", type=int, help="mitmx listen port")
+    p.add_argument("--mitmx-script", action="append", default=[], help="extra mitmproxy addon for mitmx; may be repeated")
+    p.add_argument("--mitmx-set", action="append", default=[], help="mitmx --set option; may be repeated")
+    p.add_argument("--mitmx-extra-arg", action="append", default=[], help="extra raw mitmdump arg for mitmx; may be repeated")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="target command; put -- before it")
+    p.set_defaults(func=cmd_spawn)
+
+    p = sub.add_parser("list", help="list ptyx sessions")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("status", help="show one session status")
+    p.add_argument("session")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("send", help="send text to a session PTY")
+    p.add_argument("session")
+    p.add_argument("--text", default="", help="text to send")
+    p.add_argument("--stdin", action="store_true", help="read bytes to send from stdin")
+    p.add_argument("--enter", action="store_true", help="append Enter (CR) after the text")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_send)
+
+    p = sub.add_parser("key", help="send special keys to a session PTY")
+    p.add_argument("session")
+    p.add_argument("keys", nargs="+")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_key)
+
+    p = sub.add_parser("read", help="read recent cleaned output from a session")
+    p.add_argument("session")
+    p.add_argument("--lines", type=int, help="only print the last N lines")
+    p.add_argument("--chars", type=int, default=12000, help="tail size in cleaned characters")
+    p.add_argument("--bytes", type=int, default=65536, help="tail size for --raw")
+    p.add_argument("--raw", action="store_true", help="write raw PTY bytes to stdout")
+    p.add_argument("--screen", action="store_true", help="print the pyte terminal screen model if available")
+    p.set_defaults(func=cmd_read)
+
+    p = sub.add_parser("expect", help="wait until output matches a pattern")
+    p.add_argument("session")
+    p.add_argument("pattern")
+    p.add_argument("--timeout", type=float, default=10)
+    p.add_argument("--fixed", action="store_true", help="treat pattern as a literal string")
+    p.add_argument("--print-match", action="store_true")
+    p.set_defaults(func=cmd_expect)
+
+    p = sub.add_parser("resize", help="resize a session PTY")
+    p.add_argument("session")
+    p.add_argument("--rows", type=int, required=True)
+    p.add_argument("--cols", type=int, required=True)
+    p.set_defaults(func=cmd_resize)
+
+    p = sub.add_parser("signal", help="send a signal to the target process group")
+    p.add_argument("session")
+    p.add_argument("sig")
+    p.set_defaults(func=cmd_signal)
+
+    p = sub.add_parser("wait", help="wait for a target to exit and return its exit code")
+    p.add_argument("session")
+    p.add_argument("--timeout", type=float, help="seconds to wait before failing")
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("kill", help="shut down a session daemon and target")
+    p.add_argument("session")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_kill)
+
+    p = sub.add_parser("__daemon", help=argparse.SUPPRESS)
+    p.add_argument("session_dir")
+    p.set_defaults(func=cmd_daemon)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 2
+    try:
+        return int(args.func(args))
+    except PtyxError as exc:
+        eprint(f"{APP}: error: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

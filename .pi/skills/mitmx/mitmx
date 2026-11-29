@@ -1,0 +1,900 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#     "mitmproxy>=12,<13",
+#     "curl_cffi>=0.17,<0.18",
+#     "wreq>=0.13,<0.14",
+# ]
+# ///
+"""
+mitmx - a small, draft wrapper around mitmproxy/mitmdump.
+
+Goals:
+  * Make mitmdump feel closer to HTTP Toolkit for common Linux CLI work.
+  * Provide one-command launchers for commands, shells, and browsers.
+  * Provide a stable, JSON-speaking entry point (`serve --json`) for agents/CI.
+  * Keep all state in explicit files: session.json, flows.mitm, flows.jsonl,
+    and mitmdump.log.
+
+The wrapper itself uses only the standard library. Its runtime
+dependencies (mitmproxy for mitmdump, plus curl_cffi/wreq for the
+bundled egress addon) are declared in the PEP 723 block above and are
+provisioned automatically by uv. Run `./mitmx` or
+`uv run --script ./mitmx`. It shells out to mitmdump and, when asked, to
+certutil / the OS trust-store tools.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Optional, Sequence
+
+APP = "mitmx"
+CERT_NAME = "mitmproxy-ca-cert.pem"
+CERT_NICKNAME = "mitmx"
+PROXY_ENV_KEYS = [
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "GIT_SSL_CAINFO",
+    "PIP_CERT",
+    "MITMX_PROXY_URL",
+    "MITMX_CA_CERT",
+    "MITMX_SESSION_DIR",
+    "MITMX_FLOWS_JSONL",
+]
+
+JSONL_ADDON = r'''
+import json
+import os
+import time
+from mitmproxy import http
+
+_path = os.environ.get("MITMX_JSONL_PATH")
+
+def _write(event):
+    if not _path:
+        return
+    event.setdefault("ts", time.time())
+    try:
+        with open(_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        pass
+
+def _length(headers, raw):
+    try:
+        value = headers.get("content-length")
+        if value:
+            return int(value)
+    except Exception:
+        pass
+    try:
+        return len(raw or b"")
+    except Exception:
+        return None
+
+def request(flow: http.HTTPFlow):
+    req = flow.request
+    _write({
+        "event": "request",
+        "id": flow.id,
+        "method": req.method,
+        "url": req.pretty_url,
+        "host": req.pretty_host,
+        "path": req.path,
+        "http_version": req.http_version,
+        "content_type": req.headers.get("content-type"),
+        "request_bytes": _length(req.headers, req.raw_content),
+    })
+
+def response(flow: http.HTTPFlow):
+    if flow.response is None:
+        return
+    res = flow.response
+    req = flow.request
+    _write({
+        "event": "response",
+        "id": flow.id,
+        "method": req.method,
+        "url": req.pretty_url,
+        "status_code": res.status_code,
+        "reason": res.reason,
+        "content_type": res.headers.get("content-type"),
+        "response_bytes": _length(res.headers, res.raw_content),
+    })
+
+def error(flow: http.HTTPFlow):
+    if flow.error is None:
+        return
+    _write({
+        "event": "error",
+        "id": flow.id,
+        "url": flow.request.pretty_url if flow.request else None,
+        "error": str(flow.error),
+    })
+'''
+
+
+class MitmxError(RuntimeError):
+    pass
+
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+def which(name: str) -> Optional[str]:
+    # Prefer a sibling of the running interpreter (e.g. the mitmdump
+    # installed next to the Python uv provisioned for this script)
+    # over a PATH lookup.
+    sibling = Path(sys.executable).with_name(name)
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return shutil.which(name)
+
+
+def default_confdir() -> Path:
+    raw = os.environ.get("MITMX_CONFDIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".mitmproxy"
+
+
+def state_home() -> Path:
+    raw = os.environ.get("XDG_STATE_HOME")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".local" / "state"
+
+
+def sanitize_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", name.strip())
+    return cleaned.strip("-") or "session"
+
+
+def free_port(host: str) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def shell_join(cmd: Sequence[str]) -> str:
+    return " ".join(shlex.quote(str(part)) for part in cmd)
+
+
+def run_cmd(
+    cmd: Sequence[str],
+    *,
+    dry_run: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    eprint(f"{APP}: $ {shell_join(cmd)}")
+    if dry_run:
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+    result = subprocess.run([str(part) for part in cmd], text=True)
+    if check and result.returncode != 0:
+        raise MitmxError(f"command failed ({result.returncode}): {shell_join(cmd)}")
+    return result
+
+
+def maybe_sudo(cmd: Sequence[str]) -> list[str]:
+    cmd = [str(part) for part in cmd]
+    if os.geteuid() == 0:
+        return cmd
+    sudo = which("sudo")
+    if not sudo:
+        raise MitmxError("this operation needs root, but sudo was not found")
+    return [sudo] + cmd
+
+
+def read_os_id() -> str:
+    path = Path("/etc/os-release")
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("ID="):
+                return line.split("=", 1)[1].strip().strip('"').lower()
+    except FileNotFoundError:
+        pass
+    return ""
+
+
+def tail_file(path: Path, lines: int = 40) -> str:
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(data[-lines:])
+    except FileNotFoundError:
+        return ""
+
+
+def ensure_ca(confdir: Path, timeout: float = 15.0) -> Path:
+    cert = confdir / CERT_NAME
+    if cert.exists() and cert.stat().st_size > 0:
+        return cert
+
+    mitmdump = which("mitmdump")
+    if not mitmdump:
+        raise MitmxError(
+            "mitmdump was not found. Run mitmx through uv (`./mitmx` or "
+            "`uv run --script ./mitmx`) so it provisions mitmproxy, or install "
+            "mitmproxy on PATH yourself."
+        )
+
+    confdir.mkdir(parents=True, exist_ok=True)
+    log_path = confdir / "mitmx-ca-generate.log"
+    port = free_port("127.0.0.1")
+    cmd = [
+        mitmdump,
+        "--set",
+        f"confdir={confdir}",
+        "--listen-host",
+        "127.0.0.1",
+        "--listen-port",
+        str(port),
+        "--flow-detail",
+        "0",
+    ]
+
+    log_handle = open(log_path, "wb")
+    proc = subprocess.Popen(cmd, stdout=log_handle, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cert.exists() and cert.stat().st_size > 0:
+                return cert
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        details = tail_file(log_path)
+        raise MitmxError(
+            "mitmdump did not create a CA in time. Recent log:\n" + details
+        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        log_handle.close()
+
+
+def certutil_has_nickname(db_dir: Path, nickname: str = CERT_NICKNAME) -> Optional[bool]:
+    certutil = which("certutil")
+    if not certutil or not db_dir.exists():
+        return None
+    result = subprocess.run(
+        [certutil, "-d", f"sql:{db_dir}", "-L"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    return nickname in result.stdout
+
+
+def install_nss_db(db_dir: Path, ca_cert: Path, *, dry_run: bool, create: bool) -> None:
+    certutil = which("certutil")
+    if not certutil:
+        eprint(f"{APP}: certutil not found; skipping NSS DB {db_dir}")
+        return
+    if not db_dir.exists() and not create:
+        eprint(f"{APP}: NSS DB does not exist; skipping {db_dir}")
+        return
+    if not db_dir.exists():
+        if dry_run:
+            eprint(f"{APP}: would create NSS DB {db_dir}")
+        else:
+            db_dir.mkdir(parents=True, exist_ok=True)
+    db = f"sql:{db_dir}"
+    if create and not (db_dir / "cert9.db").exists():
+        run_cmd(
+            [certutil, "-d", db, "-N", "--empty-password"],
+            dry_run=dry_run,
+            check=False,
+        )
+    # Replace any older mitmx entry so repeated installs are idempotent.
+    run_cmd(
+        [certutil, "-d", db, "-D", "-n", CERT_NICKNAME],
+        dry_run=dry_run,
+        check=False,
+    )
+    run_cmd(
+        [
+            certutil,
+            "-d",
+            db,
+            "-A",
+            "-t",
+            "CT,C,c",
+            "-n",
+            CERT_NICKNAME,
+            "-i",
+            str(ca_cert),
+        ],
+        dry_run=dry_run,
+        check=True,
+    )
+
+
+def install_system_trust(ca_cert: Path, *, dry_run: bool) -> None:
+    distro = read_os_id()
+    if distro in {"debian", "ubuntu", "linuxmint", "pop"}:
+        dest = Path("/usr/local/share/ca-certificates/mitmx.crt")
+        run_cmd(maybe_sudo(["cp", str(ca_cert), str(dest)]), dry_run=dry_run)
+        run_cmd(maybe_sudo(["update-ca-certificates"]), dry_run=dry_run)
+    elif distro in {"arch", "manjaro", "endeavouros"}:
+        dest = Path("/etc/ca-certificates/trust-source/anchors/mitmx.pem")
+        run_cmd(maybe_sudo(["cp", str(ca_cert), str(dest)]), dry_run=dry_run)
+        run_cmd(maybe_sudo(["trust", "extract-compat"]), dry_run=dry_run)
+    elif distro in {"fedora", "rhel", "centos", "rocky", "almalinux"}:
+        dest = Path("/etc/pki/ca-trust/source/anchors/mitmx.pem")
+        run_cmd(maybe_sudo(["cp", str(ca_cert), str(dest)]), dry_run=dry_run)
+        run_cmd(maybe_sudo(["update-ca-trust", "extract"]), dry_run=dry_run)
+    else:
+        raise MitmxError(
+            f"unsupported distro for automatic system trust install: {distro or 'unknown'}. "
+            "Install the CA manually, or use per-process env trust / NSS import instead."
+        )
+
+
+@dataclass
+class ProxySession:
+    confdir: Path
+    host: str = "127.0.0.1"
+    port: int = 0
+    scripts: list[str] = field(default_factory=list)
+    mitm_set: list[str] = field(default_factory=list)
+    extra_arg: list[str] = field(default_factory=list)
+    name: Optional[str] = None
+    dry_run: bool = False
+    quiet: bool = False
+
+    state_dir: Path = field(init=False)
+    log_path: Path = field(init=False)
+    flows_path: Path = field(init=False)
+    jsonl_path: Path = field(init=False)
+    addon_path: Path = field(init=False)
+    ca_cert: Path = field(init=False)
+    proxy_url: str = field(init=False)
+    proc: Optional[subprocess.Popen[bytes]] = field(default=None, init=False)
+    _log_handle: object = field(default=None, init=False, repr=False)
+    _java_ready: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.confdir = Path(self.confdir).expanduser()
+        if self.port == 0:
+            self.port = free_port(self.host)
+        session_name = sanitize_name(self.name) if self.name else time.strftime(
+            "%Y%m%d-%H%M%S"
+        ) + f"-{os.getpid()}"
+        self.state_dir = state_home() / APP / "sessions" / session_name
+        self.log_path = self.state_dir / "mitmdump.log"
+        self.flows_path = self.state_dir / "flows.mitm"
+        self.jsonl_path = self.state_dir / "flows.jsonl"
+        self.addon_path = self.state_dir / "mitmx_jsonl_addon.py"
+        self.ca_cert = self.confdir / CERT_NAME
+        display_host = "127.0.0.1" if self.host in {"0.0.0.0", "::"} else self.host
+        self.proxy_url = f"http://{display_host}:{self.port}"
+
+    def mitmdump_cmd(self) -> list[str]:
+        mitmdump = which("mitmdump") or "mitmdump"
+        cmd = [
+            mitmdump,
+            "--set",
+            f"confdir={self.confdir}",
+            "--listen-host",
+            self.host,
+            "--listen-port",
+            str(self.port),
+            "--save-stream-file",
+            str(self.flows_path),
+            "--flow-detail",
+            "1",
+            "-s",
+            str(self.addon_path),
+        ]
+        for script in self.scripts:
+            cmd += ["-s", script]
+        for item in self.mitm_set:
+            cmd += ["--set", item]
+        cmd += [str(part) for part in self.extra_arg]
+        return cmd
+
+    def __enter__(self) -> "ProxySession":
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.confdir.mkdir(parents=True, exist_ok=True)
+        self.addon_path.write_text(JSONL_ADDON, encoding="utf-8")
+        self.jsonl_path.touch(exist_ok=True)
+
+        if self.dry_run:
+            self.write_session_json()
+            return self
+
+        mitmdump = which("mitmdump")
+        if not mitmdump:
+            raise MitmxError(
+                "mitmdump was not found. Run mitmx through uv (`./mitmx` or "
+                "`uv run --script ./mitmx`) so it provisions mitmproxy, or install "
+                "mitmproxy on PATH yourself."
+            )
+
+        self._log_handle = open(self.log_path, "wb")
+        mitm_env = os.environ.copy()
+        mitm_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        mitm_env["MITMX_JSONL_PATH"] = str(self.jsonl_path)
+        mitm_env["MITMX_SESSION_DIR"] = str(self.state_dir)
+        mitm_env["MITMX_CA_CERT"] = str(self.ca_cert)
+        self.proc = subprocess.Popen(
+            self.mitmdump_cmd(),
+            stdout=self._log_handle,  # type: ignore[arg-type]
+            stderr=subprocess.STDOUT,
+            env=mitm_env,
+            start_new_session=True,
+        )
+        try:
+            self.wait_until_ready()
+            self.write_session_json()
+        except Exception:
+            self.stop()
+            raise
+        if not self.quiet:
+            eprint(f"{APP}: proxy {self.proxy_url}")
+            eprint(f"{APP}: session {self.state_dir}")
+        return self
+
+    def wait_until_ready(self) -> None:
+        assert self.proc is not None
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                details = tail_file(self.log_path)
+                raise MitmxError(f"mitmdump exited early. Recent log:\n{details}")
+            try:
+                with socket.create_connection((self.host, self.port), timeout=0.25):
+                    pass
+            except OSError:
+                time.sleep(0.1)
+                continue
+            if self.ca_cert.exists() and self.ca_cert.stat().st_size > 0:
+                return
+            time.sleep(0.1)
+        details = tail_file(self.log_path)
+        raise MitmxError(f"mitmdump did not become ready in time. Recent log:\n{details}")
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        if self._log_handle is not None:
+            try:
+                self._log_handle.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._log_handle = None
+        self.write_session_json()
+
+    def session_info(self) -> dict[str, object]:
+        return {
+            "app": APP,
+            "proxy_url": self.proxy_url,
+            "host": self.host,
+            "port": self.port,
+            "confdir": str(self.confdir),
+            "ca_cert": str(self.ca_cert),
+            "ca_exists": self.ca_cert.exists(),
+            "session_dir": str(self.state_dir),
+            "flows_mitm": str(self.flows_path),
+            "flows_jsonl": str(self.jsonl_path),
+            "mitmdump_log": str(self.log_path),
+            "mitmdump_pid": self.proc.pid if self.proc else None,
+            "dry_run": self.dry_run,
+        }
+
+    def write_session_json(self) -> None:
+        try:
+            (self.state_dir / "session.json").write_text(
+                json.dumps(self.session_info(), indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except FileNotFoundError:
+            pass
+
+    def _maybe_java_truststore(self, env: dict[str, str]) -> None:
+        if self.dry_run or self._java_ready or not self.ca_cert.exists():
+            return
+        keytool = which("keytool")
+        if not keytool:
+            return
+        truststore = self.state_dir / "mitmx-truststore.p12"
+        if not truststore.exists():
+            result = subprocess.run(
+                [
+                    keytool,
+                    "-importcert",
+                    "-noprompt",
+                    "-trustcacerts",
+                    "-alias",
+                    CERT_NICKNAME,
+                    "-file",
+                    str(self.ca_cert),
+                    "-keystore",
+                    str(truststore),
+                    "-storetype",
+                    "PKCS12",
+                    "-storepass",
+                    "changeit",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if result.returncode != 0:
+                return
+        option = (
+            f"-Djavax.net.ssl.trustStore={truststore} "
+            "-Djavax.net.ssl.trustStorePassword=changeit "
+            "-Djavax.net.ssl.trustStoreType=PKCS12"
+        )
+        existing = env.get("JAVA_TOOL_OPTIONS", "")
+        env["JAVA_TOOL_OPTIONS"] = (existing + " " + option).strip()
+        self._java_ready = True
+
+    def env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]:
+            env[key] = self.proxy_url
+        no_proxy = [part.strip() for part in env.get("NO_PROXY", env.get("no_proxy", "")).split(",") if part.strip()]
+        for host in ["localhost", "127.0.0.1", "::1"]:
+            if host not in no_proxy:
+                no_proxy.append(host)
+        env["no_proxy"] = ",".join(no_proxy)
+        env["NO_PROXY"] = env["no_proxy"]
+
+        ca = str(self.ca_cert)
+        for key in [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "GIT_SSL_CAINFO",
+            "PIP_CERT",
+        ]:
+            env[key] = ca
+        env["MITMX_PROXY_URL"] = self.proxy_url
+        env["MITMX_CA_CERT"] = ca
+        env["MITMX_SESSION_DIR"] = str(self.state_dir)
+        env["MITMX_FLOWS_JSONL"] = str(self.jsonl_path)
+        env["MITMX_JSONL_PATH"] = str(self.jsonl_path)
+        self._maybe_java_truststore(env)
+        return env
+
+    def public_env(self) -> dict[str, str]:
+        env = self.env()
+        return {key: env[key] for key in PROXY_ENV_KEYS if key in env}
+
+
+def session_from_args(args: argparse.Namespace) -> ProxySession:
+    return ProxySession(
+        confdir=args.confdir,
+        host=args.host,
+        port=args.port,
+        scripts=list(getattr(args, "script", []) or []),
+        mitm_set=list(getattr(args, "mitm_set", []) or []),
+        extra_arg=list(getattr(args, "extra_arg", []) or []),
+        name=getattr(args, "name", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
+
+
+def strip_remainder(cmd: Sequence[str]) -> list[str]:
+    result = list(cmd)
+    if result and result[0] == "--":
+        result = result[1:]
+    if not result:
+        raise MitmxError("missing command. Example: mitmx run -- curl https://example.com")
+    return result
+
+
+def cmd_ca_path(args: argparse.Namespace) -> int:
+    print(args.confdir / CERT_NAME)
+    return 0
+
+
+def cmd_ca_generate(args: argparse.Namespace) -> int:
+    print(ensure_ca(args.confdir))
+    return 0
+
+
+def cmd_ca_status(args: argparse.Namespace) -> int:
+    ca_cert = args.confdir / CERT_NAME
+    nss_db = Path.home() / ".pki" / "nssdb"
+    info = {
+        "confdir": str(args.confdir),
+        "ca_cert": str(ca_cert),
+        "ca_exists": ca_cert.exists() and ca_cert.stat().st_size > 0,
+        "mitmdump": which("mitmdump"),
+        "certutil": which("certutil"),
+        "user_nss_db": str(nss_db),
+        "user_nss_has_mitmx": certutil_has_nickname(nss_db),
+        "os_id": read_os_id(),
+    }
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        for key, value in info.items():
+            print(f"{key}: {value}")
+    return 0
+
+
+def cmd_ca_install(args: argparse.Namespace) -> int:
+    ca_cert = args.confdir / CERT_NAME
+    if args.dry_run:
+        eprint(f"{APP}: dry-run CA install using {ca_cert}")
+    else:
+        ca_cert = ensure_ca(args.confdir)
+
+    if args.nss:
+        install_nss_db(Path.home() / ".pki" / "nssdb", ca_cert, dry_run=args.dry_run, create=True)
+    if args.firefox:
+        profiles = sorted((Path.home() / ".mozilla" / "firefox").glob("*.default*"))
+        if not profiles:
+            eprint(f"{APP}: no Firefox profiles found; skipping Firefox NSS import")
+        for profile in profiles:
+            install_nss_db(profile, ca_cert, dry_run=args.dry_run, create=False)
+    if args.system:
+        install_system_trust(ca_cert, dry_run=args.dry_run)
+    else:
+        eprint(f"{APP}: skipped system trust store (pass --system to install there)")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cmd = strip_remainder(args.cmd)
+    with session_from_args(args) as session:
+        if args.dry_run:
+            print(json.dumps({"proxy_url": session.proxy_url, "env": session.public_env(), "cmd": cmd}, indent=2))
+            return 0
+        try:
+            return subprocess.call(cmd, env=session.env())
+        except FileNotFoundError:
+            raise MitmxError(f"command not found: {cmd[0]}")
+        except KeyboardInterrupt:
+            return 130
+
+
+def cmd_shell(args: argparse.Namespace) -> int:
+    shell = args.shell or os.environ.get("SHELL") or "/bin/bash"
+    shell_path = which(shell) or shell
+    with session_from_args(args) as session:
+        if args.dry_run:
+            print(json.dumps({"proxy_url": session.proxy_url, "env": session.public_env(), "shell": shell_path}, indent=2))
+            return 0
+        env = session.env()
+        env["MITMX_SHELL"] = "1"
+        if not args.quiet:
+            eprint(f"{APP}: starting intercepted shell {shell_path}; exit the shell to stop mitmdump")
+        try:
+            return subprocess.call([shell_path, "-i"], env=env)
+        except KeyboardInterrupt:
+            return 130
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    with session_from_args(args) as session:
+        info = session.session_info()
+        if args.json:
+            print(json.dumps(info), flush=True)
+        else:
+            print(f"proxy: {session.proxy_url}")
+            print(f"ca: {session.ca_cert}")
+            print(f"session: {session.state_dir}")
+            print(f"flows: {session.jsonl_path}")
+        if args.dry_run:
+            return 0
+        assert session.proc is not None
+        try:
+            while session.proc.poll() is None:
+                time.sleep(0.25)
+            return int(session.proc.returncode or 0)
+        except KeyboardInterrupt:
+            return 130
+
+
+def find_browser(requested: str) -> tuple[str, str]:
+    chromium_candidates = [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "brave-browser",
+        "microsoft-edge",
+    ]
+    if requested in {"chromium", "chrome", "brave"}:
+        wanted = {
+            "chrome": ["google-chrome", "google-chrome-stable"],
+            "brave": ["brave-browser"],
+            "chromium": chromium_candidates,
+        }[requested]
+        for candidate in wanted:
+            path = which(candidate)
+            if path:
+                return "chromium", path
+        raise MitmxError(f"requested browser not found: {requested}")
+    if requested == "firefox":
+        path = which("firefox")
+        if path:
+            return "firefox", path
+        raise MitmxError("firefox not found")
+    for candidate in chromium_candidates:
+        path = which(candidate)
+        if path:
+            return "chromium", path
+    path = which("firefox")
+    if path:
+        return "firefox", path
+    raise MitmxError("no supported browser found (looked for Chrome/Chromium/Brave/Edge/Firefox)")
+
+
+def cmd_browser(args: argparse.Namespace) -> int:
+    kind, exe = find_browser(args.browser)
+    url = args.url or "about:blank"
+    with session_from_args(args) as session:
+        profile_dir = session.state_dir / "browser-profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        if kind == "chromium":
+            cmd = [
+                exe,
+                f"--user-data-dir={profile_dir}",
+                f"--proxy-server={session.proxy_url}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                url,
+            ]
+        else:
+            user_js = profile_dir / "user.js"
+            user_js.write_text(
+                "\n".join(
+                    [
+                        'user_pref("network.proxy.type", 1);',
+                        'user_pref("network.proxy.http", "127.0.0.1");',
+                        f'user_pref("network.proxy.http_port", {session.port});',
+                        'user_pref("network.proxy.ssl", "127.0.0.1");',
+                        f'user_pref("network.proxy.ssl_port", {session.port});',
+                        'user_pref("network.proxy.share_proxy_settings", true);',
+                        'user_pref("network.proxy.no_proxies_on", "localhost, 127.0.0.1");',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            if session.ca_cert.exists():
+                install_nss_db(profile_dir, session.ca_cert, dry_run=False, create=True)
+            cmd = [exe, "-profile", str(profile_dir), "-no-remote", url]
+
+        if args.dry_run:
+            print(json.dumps({"browser": kind, "executable": exe, "cmd": cmd, "proxy_url": session.proxy_url, "profile_dir": str(profile_dir)}, indent=2))
+            return 0
+        try:
+            return subprocess.call(cmd, env=session.env())
+        except KeyboardInterrupt:
+            return 130
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=APP, description="Streamlined mitmproxy/mitmdump helper for Linux CLI and agents.")
+    sub = parser.add_subparsers(dest="command")
+
+    conf_parent = argparse.ArgumentParser(add_help=False)
+    conf_parent.add_argument("--confdir", type=Path, default=default_confdir(), help="mitmproxy config/CA directory (default: ~/.mitmproxy)")
+
+    proxy_parent = argparse.ArgumentParser(add_help=False)
+    proxy_parent.add_argument("--confdir", type=Path, default=default_confdir(), help="mitmproxy config/CA directory (default: ~/.mitmproxy)")
+    proxy_parent.add_argument("--host", default="127.0.0.1", help="mitmdump listen host")
+    proxy_parent.add_argument("--port", type=int, default=0, help="mitmdump listen port (0 = pick a free port)")
+    proxy_parent.add_argument("--name", help="session name under the mitmx state directory")
+    proxy_parent.add_argument("-s", "--script", action="append", default=[], help="extra mitmproxy addon script; may be repeated")
+    proxy_parent.add_argument("--set", dest="mitm_set", action="append", default=[], help="mitmproxy --set option; may be repeated")
+    proxy_parent.add_argument("--extra-arg", action="append", default=[], help="extra raw mitmdump argument; may be repeated")
+    proxy_parent.add_argument("--dry-run", action="store_true", help="print what would be launched without starting mitmdump")
+    proxy_parent.add_argument("--quiet", action="store_true", help="reduce stderr status messages")
+
+    p_ca = sub.add_parser("ca", help="CA helpers")
+    ca_sub = p_ca.add_subparsers(dest="ca_command")
+
+    p = ca_sub.add_parser("path", parents=[conf_parent], help="print CA certificate path")
+    p.set_defaults(func=cmd_ca_path)
+
+    p = ca_sub.add_parser("generate", parents=[conf_parent], help="generate the mitmproxy CA if missing")
+    p.set_defaults(func=cmd_ca_generate)
+
+    p = ca_sub.add_parser("status", parents=[conf_parent], help="show CA/tool status")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_ca_status)
+
+    p = ca_sub.add_parser("install", parents=[conf_parent], help="install CA into user NSS DBs; optionally system trust")
+    p.add_argument("--system", action="store_true", help="also install into the OS trust store (uses sudo when needed)")
+    p.add_argument("--nss", action=argparse.BooleanOptionalAction, default=True, help="install into ~/.pki/nssdb")
+    p.add_argument("--firefox", action=argparse.BooleanOptionalAction, default=True, help="install into existing Firefox profile DBs")
+    p.add_argument("--dry-run", action="store_true", help="print trust-store commands without changing the system")
+    p.set_defaults(func=cmd_ca_install)
+
+    p = sub.add_parser("run", parents=[proxy_parent], help="run one command through mitmdump")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run; put -- before it")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("shell", parents=[proxy_parent], help="open an interactive shell through mitmdump")
+    p.add_argument("--shell", help="shell executable (default: $SHELL or /bin/bash)")
+    p.set_defaults(func=cmd_shell)
+
+    p = sub.add_parser("serve", parents=[proxy_parent], help="run mitmdump in the foreground for agents/CI")
+    p.add_argument("--json", action="store_true", help="print one JSON session object before waiting")
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("browser", parents=[proxy_parent], help="launch a throwaway browser profile through mitmdump")
+    p.add_argument("--browser", choices=["auto", "chromium", "chrome", "brave", "firefox"], default="auto")
+    p.add_argument("url", nargs="?", default="about:blank")
+    p.set_defaults(func=cmd_browser)
+
+    return parser
+
+
+def _raise_keyboard_interrupt(signum, frame) -> None:
+    raise KeyboardInterrupt
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 2
+    if hasattr(args, "confdir"):
+        args.confdir = Path(args.confdir).expanduser()
+    old_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    try:
+        return int(args.func(args))
+    except MitmxError as exc:
+        eprint(f"{APP}: error: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        signal.signal(signal.SIGTERM, old_sigterm)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
