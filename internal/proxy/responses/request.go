@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -36,11 +37,16 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 	}
 	for _, t := range req.Tools {
 		if t.Type != "" && t.Type != "function" {
-			continue // only function tools are translated
+			// Hosted, custom, and unknown definitions have no portable IR form.
+			// Mark the request so routing keeps it on a native Responses target.
+			out.ResponsesNativeTools = true
+			continue
 		}
 		out.Tools = append(out.Tools, ir.Tool{Name: t.Name, Description: t.Description, Parameters: t.Parameters, Strict: t.Strict})
 	}
-	out.ToolChoice = decodeToolChoice(req.ToolChoice)
+	choice, nativeChoice := decodeToolChoice(req.ToolChoice)
+	out.ToolChoice = choice
+	out.ResponsesNativeTools = out.ResponsesNativeTools || nativeChoice
 	out.OutputFormat = decodeResponseTextFormat(req.Text)
 	msgs, err := decodeInput(req.Input, &out.System)
 	if err != nil {
@@ -219,33 +225,40 @@ func decodeParts(raw json.RawMessage) []ir.ContentBlock {
 	return blocks
 }
 
-func decodeToolChoice(raw json.RawMessage) *ir.ToolChoice {
-	if len(raw) == 0 {
-		return nil
+// decodeToolChoice maps only portable function choices to IR. A non-function or
+// unknown shape sets native because the original tool_choice bytes are the only
+// faithful representation. Absent and null mean no choice.
+func decodeToolChoice(raw json.RawMessage) (*ir.ToolChoice, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
 	}
-	if raw[0] == '"' {
+	if trimmed[0] == '"' {
 		var s string
-		if json.Unmarshal(raw, &s) != nil {
-			return nil
+		if json.Unmarshal(trimmed, &s) != nil {
+			return nil, true
 		}
 		switch s {
 		case "auto":
-			return &ir.ToolChoice{Type: ir.ToolChoiceAuto}
+			return &ir.ToolChoice{Type: ir.ToolChoiceAuto}, false
 		case "none":
-			return &ir.ToolChoice{Type: ir.ToolChoiceNone}
+			return &ir.ToolChoice{Type: ir.ToolChoiceNone}, false
 		case "required":
-			return &ir.ToolChoice{Type: ir.ToolChoiceAny}
+			return &ir.ToolChoice{Type: ir.ToolChoiceAny}, false
 		}
-		return nil
+		return nil, true
 	}
 	var obj struct {
 		Type string `json:"type"`
 		Name string `json:"name"`
 	}
-	if json.Unmarshal(raw, &obj) != nil {
-		return nil
+	if trimmed[0] != '{' || json.Unmarshal(trimmed, &obj) != nil {
+		return nil, true
 	}
-	return &ir.ToolChoice{Type: ir.ToolChoiceTool, Name: obj.Name}
+	if obj.Type != "function" || obj.Name == "" {
+		return nil, true
+	}
+	return &ir.ToolChoice{Type: ir.ToolChoiceTool, Name: obj.Name}, false
 }
 
 // decodeInclude validates each Responses include entry as a JSON string and

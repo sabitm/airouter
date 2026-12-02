@@ -36,6 +36,9 @@ const (
 	// responsesStateAmbiguous is returned before any upstream contact when more
 	// than one provider/model destination could receive opaque history.
 	responsesStateAmbiguous = "provider-owned Responses reasoning is ambiguous across multiple providers or models in combo"
+
+	responsesToolsUnsupported = "hosted or custom Responses tools are not supported by this upstream format"
+	responsesToolsNoProvider  = "hosted or custom Responses tools are not supported by any provider in combo"
 )
 
 func preservesAnthropicThinking(codecID string) bool {
@@ -326,6 +329,14 @@ func preservesResponsesReasoning(codecID string) bool {
 	default:
 		return false
 	}
+}
+
+// preservesResponsesTools reports whether the codec can carry the original
+// Responses tool definitions and tool_choice. Only the equal-id native codec
+// preserves these bytes; Codex, Grok Build, and OpenCode Responses rebuild
+// tools through the IR and must be filtered before send.
+func preservesResponsesTools(codecID string) bool {
+	return codecID == codecResponsesCodec
 }
 
 // requestThinkingHistory reports whether decoded history contains Anthropic

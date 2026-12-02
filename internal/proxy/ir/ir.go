@@ -367,7 +367,12 @@ type Request struct {
 	Stream        bool
 	Tools         []Tool
 	ToolChoice    *ToolChoice
-	Thinking      *Thinking
+	// ResponsesNativeTools is true when a Responses ingress carried a tool
+	// definition or tool_choice the shared IR cannot represent. The original
+	// body remains the source of truth, so only a native Responses target may
+	// serve the request; translated targets must be filtered before send.
+	ResponsesNativeTools bool
+	Thinking             *Thinking
 	// PromptCacheKey is the caller's explicit Responses prompt-cache key.
 	// Nil means absent or null; a non-nil pointer preserves an explicit empty
 	// string. It is body field intent, never session identity.

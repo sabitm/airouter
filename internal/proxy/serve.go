@@ -507,11 +507,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 			last = p.serveTranslated(w, attemptCtx, res, ingress, backend, provider, t.UpstreamModel, attemptBody, &prep)
 		}
 
-		attachmentSkip := last.retry && (last.logErr == skipLogAttachment || last.logErr == skipLogThinking)
+		structuralSkip := last.retry && isStructuralSkip(last.logErr)
 		if last.logErr == "request canceled" && ctxErr(r.Context()) {
 			break
 		}
-		if !attachmentSkip && (last.retry || last.written || last.status != 0) {
+		if !structuralSkip && (last.retry || last.written || last.status != 0) {
 			sawRealAttempt = true
 			if last.retry || (!last.retry && !last.written) {
 				lastReal = last
@@ -543,11 +543,14 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 			}
 			break
 		}
-		if attachmentSkip {
+		if structuralSkip {
 			// Materialization / late structural skip: no health penalty.
 			event := "attachment_target_skipped"
-			if last.logErr == skipLogThinking {
+			switch last.logErr {
+			case skipLogThinking:
 				event = "thinking_target_skipped"
+			case skipLogResponsesTools:
+				event = "responses_tools_target_skipped"
 			}
 			observability.Logger(r.Context(), p.logger).Debug(event,
 				"event", event,
@@ -618,9 +621,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, ingress codec) {
 	if !last.written {
 		// Prefer a real compatible-target failure over a trailing materialize skip.
 		outcome := last
-		if last.logErr == skipLogAttachment && sawRealAttempt && lastReal.status != 0 {
+		if (last.logErr == skipLogAttachment || last.logErr == skipLogResponsesTools) && sawRealAttempt && lastReal.status != 0 {
 			outcome = lastReal
-		} else if (last.logErr == skipLogAttachment || last.logErr == skipLogThinking) && !sawRealAttempt {
+		} else if isStructuralSkip(last.logErr) && !sawRealAttempt {
 			outcome = terminal(http.StatusBadRequest, last.errMsg, "invalid_request_error")
 		}
 		status := outcome.status
@@ -703,7 +706,7 @@ func emptyCandidateMessage(combo *domain.Combo, prep *attachmentPrep, filterReas
 	if prep == nil {
 		return "", false
 	}
-	if prep.needsThinkingPreservation() || prep.needsResponsesPreservation() || prep.needsAnthropicState() {
+	if prep.needsThinkingPreservation() || prep.needsResponsesPreservation() || prep.needsAnthropicState() || prep.needsResponsesToolsPreservation() {
 		if filterReason != "" {
 			return filterReason, true
 		}
@@ -712,6 +715,9 @@ func emptyCandidateMessage(combo *domain.Combo, prep *attachmentPrep, filterReas
 		}
 		if prep.needsResponsesPreservation() {
 			return responsesStateNoProvider, true
+		}
+		if prep.needsResponsesToolsPreservation() {
+			return responsesToolsNoProvider, true
 		}
 		return anthropicStateUnsupported, true
 	}
@@ -733,8 +739,9 @@ func emptyCandidateMessage(combo *domain.Combo, prep *attachmentPrep, filterReas
 // counter, then continues through the remainder so it still fails over past a
 // dead target. In both cases, disabled targets and archived providers are
 // dropped entirely (unlike backoff, which only defers). Providers whose
-// transport cannot represent the request's attachments are dropped before any
-// backoff skip credit is consumed, and each such drop is logged. Providers
+// transport cannot represent the request's attachments, reasoning state, or
+// native-only Responses tools are dropped before any backoff skip credit is
+// consumed, and each such drop is logged. Providers
 // penalized for recent pre-commit failures are deferred behind healthy ones for
 // a number of subsequent requests (stably, preserving relative order) so a
 // persistently failing target is not retried first every request. Penalized
@@ -754,15 +761,17 @@ func (p *Proxy) orderTargetsWithResponsesReplay(ctx context.Context, combo *doma
 	// Provider nil-guard keeps unit tests that omit the hydrated provider working.
 	enabled := activeComboTargets(combo)
 
-	// Structural attachment and thinking filters run before health ordering so
-	// incompatible providers never consume skip credits or receive penalties.
+	// Structural attachment, thinking, and native Responses tool filters run
+	// before health ordering so incompatible providers never consume skip
+	// credits or receive penalties.
 	compatible := enabled
 	var firstFilterReason string
 	needAttach := prep != nil && prep.hasAttachments()
 	needThink := prep != nil && prep.needsThinkingPreservation()
 	needResponses := prep != nil && prep.needsResponsesPreservation()
 	needAnthropic := prep != nil && prep.needsAnthropicState()
-	if needAttach || needThink || needResponses || needAnthropic {
+	needTools := prep != nil && prep.needsResponsesToolsPreservation()
+	if needAttach || needThink || needResponses || needAnthropic || needTools {
 		compatible = make([]domain.ComboTarget, 0, len(enabled))
 		for _, t := range enabled {
 			backend := openaiCodec
@@ -791,6 +800,12 @@ func (p *Proxy) orderTargetsWithResponsesReplay(ctx context.Context, combo *doma
 				reason = prep.checkThinking(backend)
 				if reason != "" {
 					event = "thinking_target_skipped"
+				}
+			}
+			if reason == "" && needTools {
+				reason = prep.checkResponsesTools(backend)
+				if reason != "" {
+					event = "responses_tools_target_skipped"
 				}
 			}
 			if reason != "" {
@@ -890,6 +905,9 @@ func (p *Proxy) servePassthrough(w http.ResponseWriter, ctx context.Context, res
 	if reason := prep.checkThinking(ingress); reason != "" {
 		return thinkingSkip(reason)
 	}
+	if reason := prep.checkResponsesTools(ingress); reason != "" {
+		return responsesToolsSkip(reason)
+	}
 	rewritten, err := finalizeRequestBody(body, upstreamModel, ingress, provider)
 	if err != nil {
 		return terminal(http.StatusBadRequest, "invalid JSON body", "invalid_request_error")
@@ -954,6 +972,9 @@ func (p *Proxy) serveTranslated(w http.ResponseWriter, ctx context.Context, res 
 	}
 	if reason := prep.checkThinking(backend); reason != "" {
 		return thinkingSkip(reason)
+	}
+	if reason := prep.checkResponsesTools(backend); reason != "" {
+		return responsesToolsSkip(reason)
 	}
 	if err := prep.materialize(ctx, req, backend); err != nil {
 		return materializeSkip(err)

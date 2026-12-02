@@ -47,6 +47,9 @@ func (p *Proxy) streamPassthrough(w http.ResponseWriter, ctx context.Context, re
 	if reason := prep.checkThinking(ingress); reason != "" {
 		return thinkingSkip(reason)
 	}
+	if reason := prep.checkResponsesTools(ingress); reason != "" {
+		return responsesToolsSkip(reason)
+	}
 	rewritten, err := finalizeRequestBody(body, upstreamModel, ingress, provider)
 	if err != nil {
 		return terminal(http.StatusBadRequest, "invalid JSON body", "invalid_request_error")
@@ -345,6 +348,9 @@ func (p *Proxy) streamTranslated(w http.ResponseWriter, ctx context.Context, res
 	}
 	if reason := prep.checkThinking(backend); reason != "" {
 		return thinkingSkip(reason)
+	}
+	if reason := prep.checkResponsesTools(backend); reason != "" {
+		return responsesToolsSkip(reason)
 	}
 	if err := prep.materialize(ctx, req, backend); err != nil {
 		return materializeSkip(err)

@@ -201,23 +201,33 @@ func TestRawArgs(t *testing.T) {
 
 func TestDecodeToolChoice(t *testing.T) {
 	cases := []struct {
-		name    string
-		raw     string
-		want    *ir.ToolChoice
-		wantNil bool
+		name       string
+		raw        string
+		want       *ir.ToolChoice
+		wantNil    bool
+		wantNative bool
 	}{
-		{"empty", "", nil, true},
-		{"auto", `"auto"`, &ir.ToolChoice{Type: ir.ToolChoiceAuto}, false},
-		{"none", `"none"`, &ir.ToolChoice{Type: ir.ToolChoiceNone}, false},
-		{"required", `"required"`, &ir.ToolChoice{Type: ir.ToolChoiceAny}, false},
-		{"object", `{"type":"function","name":"get_weather"}`, &ir.ToolChoice{Type: ir.ToolChoiceTool, Name: "get_weather"}, false},
-		{"unknown string", `"random"`, nil, true},
-		{"invalid string", `"bad`, nil, true},
-		{"invalid object", `{bad`, nil, true},
+		{"empty", "", nil, true, false},
+		{"null", `null`, nil, true, false},
+		{"auto", `"auto"`, &ir.ToolChoice{Type: ir.ToolChoiceAuto}, false, false},
+		{"none", `"none"`, &ir.ToolChoice{Type: ir.ToolChoiceNone}, false, false},
+		{"required", `"required"`, &ir.ToolChoice{Type: ir.ToolChoiceAny}, false, false},
+		{"function object", `{"type":"function","name":"get_weather"}`, &ir.ToolChoice{Type: ir.ToolChoiceTool, Name: "get_weather"}, false, false},
+		{"function object without name", `{"type":"function"}`, nil, true, true},
+		{"hosted object", `{"type":"web_search"}`, nil, true, true},
+		{"custom object with name", `{"type":"custom","name":"freeform"}`, nil, true, true},
+		{"allowed tools", `{"type":"allowed_tools","mode":"auto","tools":[]}`, nil, true, true},
+		{"type-less object with name", `{"name":"get_weather"}`, nil, true, true},
+		{"unknown string", `"random"`, nil, true, true},
+		{"invalid string", `"bad`, nil, true, true},
+		{"invalid object", `{bad`, nil, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := decodeToolChoice(json.RawMessage(tc.raw))
+			got, native := decodeToolChoice(json.RawMessage(tc.raw))
+			if native != tc.wantNative {
+				t.Errorf("native = %v, want %v", native, tc.wantNative)
+			}
 			if tc.wantNil {
 				if got != nil {
 					t.Errorf("got %+v, want nil", got)

@@ -21,6 +21,10 @@ type attachmentPrep struct {
 	// provider-owned Responses reasoning ID or encrypted_content that must not
 	// be retried at another provider or model.
 	preserveResponsesState bool
+	// preserveResponsesTools is true when the Responses ingress carries a tool
+	// definition or tool_choice only native Responses passthrough can preserve.
+	// It is request-shape compatibility, not provider-owned reasoning state.
+	preserveResponsesTools bool
 	// preserveAnthropicState is true when the request carries typed server
 	// tools, server blocks, or other Anthropic-only fields.
 	preserveAnthropicState bool
@@ -66,6 +70,7 @@ func (a *attachmentPrep) inspectDecoded(req *ir.Request) error {
 	a.inspected = true
 	a.preserveThinking = requiresAnthropicThinking(req)
 	a.preserveResponsesState = requestResponsesOwnedState(req)
+	a.preserveResponsesTools = req != nil && req.ResponsesNativeTools
 	a.preserveAnthropicState = requestAnthropicOwnedState(req)
 	a.legacyOutputFormat = requestAnthropicOutputFormat(req)
 	a.portableOutputFormat = nil
@@ -98,6 +103,10 @@ func (a *attachmentPrep) needsThinkingPreservation() bool {
 
 func (a *attachmentPrep) needsResponsesPreservation() bool {
 	return a != nil && a.preserveResponsesState
+}
+
+func (a *attachmentPrep) needsResponsesToolsPreservation() bool {
+	return a != nil && a.preserveResponsesTools
 }
 
 // needsAnthropicState reports request intent that must be filtered before
@@ -167,6 +176,19 @@ func (a *attachmentPrep) checkCompatible(backend codec, translated bool) string 
 		return ""
 	}
 	return media.CapsForCodecID(backend.id).Incompatible(a.atts, translated)
+}
+
+// checkResponsesTools returns a reason when backend cannot preserve a
+// native-only Responses tool definition or tool_choice. This is request-shape
+// compatibility, not provider-owned reasoning state.
+func (a *attachmentPrep) checkResponsesTools(backend codec) string {
+	if a == nil || !a.preserveResponsesTools {
+		return ""
+	}
+	if preservesResponsesTools(backend.id) {
+		return ""
+	}
+	return responsesToolsUnsupported
 }
 
 // materialize fetches remote image URLs into inline Data on a per-attempt IR
@@ -257,6 +279,20 @@ func incompatibleSkip(reason string) attemptResult {
 	}
 }
 
+func responsesToolsSkip(reason string) attemptResult {
+	if reason == "" {
+		reason = responsesToolsUnsupported
+	}
+	// retry=true so the loop advances, but callers must not penalizeProvider.
+	return attemptResult{
+		retry:   true,
+		status:  400,
+		errMsg:  clampErrorMessage(reason),
+		logErr:  skipLogResponsesTools,
+		errType: "invalid_request_error",
+	}
+}
+
 // materializeSkip is a non-health failover for remote fetch / materialization
 // failures. The target is not contacted further and is not penalized.
 func materializeSkip(err error) attemptResult {
@@ -272,3 +308,16 @@ func materializeSkip(err error) attemptResult {
 // skipLogAttachment distinguishes structural/materialization attachment skips
 // from real upstream failures so serve does not penalize provider health.
 const skipLogAttachment = "attachment_incompatible"
+
+// skipLogResponsesTools marks a local native-tool request-shape skip. Like an
+// attachment skip, it must not consume health or terminate a mixed combo early.
+const skipLogResponsesTools = "responses_tools_incompatible"
+
+func isStructuralSkip(logErr string) bool {
+	switch logErr {
+	case skipLogAttachment, skipLogThinking, skipLogResponsesTools:
+		return true
+	default:
+		return false
+	}
+}
