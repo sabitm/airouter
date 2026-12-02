@@ -2,3 +2,6 @@
 *.db
 *.db-shm
 *.db-wal
+/.pi/skills/mitmx
+/.pi/skills/ptyx
+/.pi/skills/chromex
