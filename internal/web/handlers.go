@@ -158,6 +158,7 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	// Settings
 	mux.HandleFunc("GET /dashboard/settings", h.settingsPage)
 	mux.HandleFunc("GET /dashboard/export", h.exportConfig)
+	mux.HandleFunc("POST /dashboard/export/custom", h.exportCustom)
 	mux.HandleFunc("POST /dashboard/import", h.importConfig)
 	mux.HandleFunc("GET /dashboard/har/status", h.harStatus)
 	mux.HandleFunc("POST /dashboard/har/start", h.harStart)
@@ -1454,8 +1455,39 @@ func (h *Handler) harView(errMsg string) HARView {
 	return v
 }
 
+// SettingsView is the settings page data. Export holds metadata only; selected
+// ID sets are kept so a rejected custom export can re-render the same choices.
+type SettingsView struct {
+	HAR                 HARView
+	Export              *store.ExportCatalog
+	SelectedProviderIDs map[int64]bool
+	SelectedComboIDs    map[int64]bool
+	ExportError         string
+}
+
 func (h *Handler) settingsPage(w http.ResponseWriter, r *http.Request) {
-	render(w, r, SettingsPage(h.harView("")))
+	h.renderSettingsPage(w, r, http.StatusOK, "", nil, nil)
+}
+
+func (h *Handler) renderSettingsPage(w http.ResponseWriter, r *http.Request, status int, errMsg string, providerIDs, comboIDs []int64) {
+	catalog, err := h.store.ExportCatalog(r.Context())
+	if err != nil {
+		h.logger.Error("settings_export_catalog_failed", "error", err)
+		http.Error(w, "failed to load export options", http.StatusInternalServerError)
+		return
+	}
+	view := SettingsView{
+		HAR:                 h.harView(""),
+		Export:              catalog,
+		SelectedProviderIDs: exportIDSet(providerIDs),
+		SelectedComboIDs:    exportIDSet(comboIDs),
+		ExportError:         errMsg,
+	}
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+	}
+	render(w, r, SettingsPage(view))
 }
 
 func (h *Handler) harStatus(w http.ResponseWriter, r *http.Request) {

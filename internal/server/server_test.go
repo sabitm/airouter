@@ -220,6 +220,7 @@ func TestCORS_NotEmittedOnDashboardEndToEnd(t *testing.T) {
 	h := srv.Handler()
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/dashboard/export"},
+		{http.MethodPost, "/dashboard/export/custom"},
 		{http.MethodGet, "/dashboard/providers"},
 		{http.MethodGet, "/debug/har"},
 	} {
@@ -1138,6 +1139,7 @@ func TestDashboardDisabledUnregistersWebRoutes(t *testing.T) {
 		{http.MethodGet, "/dashboard/providers"},
 		{http.MethodGet, "/dashboard/settings"},
 		{http.MethodPost, "/dashboard/providers"},
+		{http.MethodPost, "/dashboard/export/custom"},
 		{http.MethodPost, "/dashboard/import"},
 		{http.MethodPost, "/dashboard/har/start"},
 		{http.MethodGet, "/static/dashboard.js"},

@@ -1,10 +1,15 @@
 package web
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
 
-templ SettingsPage(har HARView) {
+	"airouter/internal/store"
+)
+
+templ SettingsPage(v SettingsView) {
 	@Layout("Settings", "/dashboard/settings") {
-		@HARPanel(har)
+		@HARPanel(v.HAR)
 		<section class="panel">
 			<div class="panel-head">
 				<h1>Export</h1>
@@ -19,6 +24,46 @@ templ SettingsPage(har HARView) {
 				</ul>
 			</details>
 			<a class="button" href="/dashboard/export" download="airouter-config.json">Download config</a>
+			<details class="routing-hint advanced-export" open?={ v.ExportError != "" }>
+				<summary>Advanced export</summary>
+				<div class="advanced-export-body">
+					<p class="hint">Select provider instances and combos to include. Nothing is selected by default. You can export only providers. A selected combo requires every provider its targets use, including disabled targets.</p>
+					<div id="export-flash" class="flash-sink" aria-live="polite">
+						if v.ExportError != "" {
+							@flash("error", v.ExportError)
+						}
+					</div>
+					<form method="post" action="/dashboard/export/custom" class="advanced-export-form">
+						<noscript><p class="hint">Use the multi-select fields to choose one or more entries.</p></noscript>
+						if v.Export == nil || len(v.Export.Providers) == 0 {
+							<p class="hint">No providers available.</p>
+						} else {
+							@exportPicker("providers", "Providers", "provider") {
+								for _, p := range v.Export.Providers {
+									{{ label := p.Name }}
+									{{ if p.Archived { label += " (archived)" } }}
+									<option value={ strconv.FormatInt(p.ID, 10) } selected?={ v.SelectedProviderIDs[p.ID] }>{ label }</option>
+								}
+							}
+						}
+						if v.Export == nil || len(v.Export.Combos) == 0 {
+							<p class="hint">No combos available.</p>
+						} else {
+							@exportPicker("combos", "Combos", "combo") {
+								for _, c := range v.Export.Combos {
+									if c.Targetless {
+										<option value={ strconv.FormatInt(c.ID, 10) } disabled>{ c.Name + " (no targets)" }</option>
+									} else {
+										<option value={ strconv.FormatInt(c.ID, 10) } selected?={ v.SelectedComboIDs[c.ID] } title={ exportComboRequirements(c.Dependencies) }>{ c.Name }</option>
+									}
+								}
+							}
+						}
+						<button type="submit">Download selected config</button>
+					</form>
+					<p class="hint">The server rejects a selection with missing combo providers. It does not add providers or drop combo targets.</p>
+				</div>
+			</details>
 		</section>
 		<section class="panel">
 			<div class="panel-head">
@@ -45,7 +90,33 @@ templ SettingsPage(har HARView) {
 				<span id="import-spinner" class="htmx-indicator import-spinner">Importing, do not refresh or close this page.</span>
 			</form>
 		</section>
+		<script src="/static/settings.js" defer></script>
 	}
+}
+
+templ exportPicker(name, legend, singular string) {
+	<fieldset class="export-group" data-export-picker>
+		<legend>{ legend }</legend>
+		<div class="row-form export-picker">
+			<select name={ name } multiple size="5" aria-label={ legend + " to export" } data-placeholder={ "Choose a " + singular }>
+				{ children... }
+			</select>
+			<button type="button" data-export-add hidden disabled>{ "Add " + singular }</button>
+		</div>
+		<ul class="export-selection" data-export-selection aria-live="polite"></ul>
+	</fieldset>
+}
+
+func exportComboRequirements(deps []store.ExportDependency) string {
+	labels := make([]string, 0, len(deps))
+	for _, dep := range deps {
+		label := dep.Name
+		if dep.Disabled {
+			label += " (disabled target)"
+		}
+		labels = append(labels, label)
+	}
+	return "Requires: " + strings.Join(labels, ", ")
 }
 
 // HARPanel is the settings HAR capture fragment (also used for HTMX poll/mutate swaps).
