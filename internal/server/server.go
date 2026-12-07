@@ -87,7 +87,7 @@ func (s *Server) handleHAR(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := s.har.Download()
+	export, err := s.har.PrepareDownload()
 	if err != nil {
 		switch {
 		case errors.Is(err, harlog.ErrNotAvailable):
@@ -103,7 +103,37 @@ func (s *Server) handleHAR(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="airouter.har"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_, _ = w.Write(data)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	controller := http.NewResponseController(w)
+	// Flush headers before encoding so the client can observe an in-progress
+	// download. The exporter does not flush; net/http batches records until the
+	// final flush.
+	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.abortHARDownload(r, err)
+	}
+	if err := export.WriteJSON(r.Context(), w); err != nil {
+		s.abortHARDownload(r, err)
+	}
+	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.abortHARDownload(r, err)
+	}
+}
+
+// abortHARDownload logs a post-commit HAR export failure and aborts the HTTP
+// stream so a partial document cannot look complete. It never logs capture
+// data, and the response headers are already committed.
+func (s *Server) abortHARDownload(r *http.Request, err error) {
+	if s.logger != nil {
+		if r.Context().Err() != nil {
+			s.logger.Debug("har_download_canceled", "event", "har_download_canceled")
+		} else {
+			s.logger.Warn("har_download_aborted", "event", "har_download_aborted", "error", err)
+		}
+	}
+	panic(http.ErrAbortHandler)
 }
 
 // cors handles browser cross-origin requests. The proxy mounts routes with
@@ -404,14 +434,18 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// Flush exposes the underlying flusher so SSE streaming keeps flushing through
-// this wrapper. net/http commits an implicit 200 on Flush, so mirror that state
-// before delegating.
-func (w *statusWriter) Flush() {
+// FlushError reports flush failures from the underlying writer. The
+// ResponseController checks this method before the legacy Flusher interface, so
+// handlers can abort a committed response when the transport has failed.
+func (w *statusWriter) FlushError() error {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Flush keeps the legacy http.Flusher contract used by SSE handlers. It
+// discards the error because http.Flusher cannot return one.
+func (w *statusWriter) Flush() {
+	_ = w.FlushError()
 }

@@ -3,7 +3,9 @@
 package harlog
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -244,19 +246,119 @@ func (r *Recorder) Stats() (pages, entries int) {
 	return len(r.pages), len(r.entries)
 }
 
-// MarshalHAR returns a pretty-printed HAR 1.2 document.
-func (r *Recorder) MarshalHAR() ([]byte, error) {
+// snapshotHAR returns a point-in-time document. It copies only the slice
+// headers; records are immutable after append, so encoding can proceed after
+// the recorder lock is released.
+func (r *Recorder) snapshotHAR() *harLog {
 	if r == nil {
-		return newHarLog("dev", nil, nil).marshal()
+		log := newHarLog("dev", nil, nil)
+		return &log
 	}
 	r.mu.Lock()
 	pages := append([]harPage(nil), r.pages...)
 	entries := append([]harEntry(nil), r.entries...)
 	version := r.version
 	r.mu.Unlock()
-	// Records are immutable after append, so the shallow slice snapshots remain
-	// stable while JSON encoding proceeds without blocking capture writes.
-	return newHarLog(version, pages, entries).marshal()
+	log := newHarLog(version, pages, entries)
+	return &log
+}
+
+// MarshalHAR returns a pretty-printed HAR 1.2 document.
+func (r *Recorder) MarshalHAR() ([]byte, error) {
+	return r.snapshotHAR().marshal()
+}
+
+// DownloadExport is a pinned HAR document selected for one download. Its pages
+// and entries are immutable, so encoding and writes never hold controller or
+// recorder locks. A file-mode export keeps its point-in-time slices even while
+// capture continues on the recorder.
+type DownloadExport struct {
+	log *harLog
+}
+
+func (e *DownloadExport) marshal() ([]byte, error) {
+	return e.log.marshal()
+}
+
+// WriteJSON streams compact HAR 1.2 JSON to w. It writes the envelope and
+// creator metadata once, then encodes and writes each page and entry separately.
+// Encoding scratch is bounded by the largest page or entry. It does not flush;
+// the HTTP handler owns response flushing.
+func (e *DownloadExport) WriteJSON(ctx context.Context, w io.Writer) error {
+	if e == nil || e.log == nil {
+		return ErrNotAvailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	version, err := json.Marshal(e.log.Version)
+	if err != nil {
+		return err
+	}
+	creator, err := json.Marshal(e.log.Creator)
+	if err != nil {
+		return err
+	}
+	prefix := make([]byte, 0, len(version)+len(creator)+len(`{"log":{"version":,"creator":,"pages":[`))
+	prefix = append(prefix, `{"log":{"version":`...)
+	prefix = append(prefix, version...)
+	prefix = append(prefix, `,"creator":`...)
+	prefix = append(prefix, creator...)
+	prefix = append(prefix, `,"pages":[`...)
+	if err := writeHARChunk(ctx, w, prefix); err != nil {
+		return err
+	}
+	if err := writeHARArray(ctx, w, e.log.Pages); err != nil {
+		return err
+	}
+	if err := writeHARChunk(ctx, w, []byte(`],"entries":[`)); err != nil {
+		return err
+	}
+	if err := writeHARArray(ctx, w, e.log.Entries); err != nil {
+		return err
+	}
+	if err := writeHARChunk(ctx, w, []byte(`]}}`)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeHARArray[T any](ctx context.Context, w io.Writer, items []T) error {
+	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := json.Marshal(items[i])
+		if err != nil {
+			return err
+		}
+		if i > 0 {
+			if err := writeHARChunk(ctx, w, []byte(",")); err != nil {
+				return err
+			}
+		}
+		if err := writeHARChunk(ctx, w, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeHARChunk(ctx context.Context, w io.Writer, p []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	n, err := w.Write(p)
+	if err != nil {
+		return err
+	}
+	if n != len(p) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 // WriteFile writes the current HAR document to path via a temp file + rename.

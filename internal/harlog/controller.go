@@ -351,11 +351,12 @@ func (c *Controller) releaseOne(rec *Recorder) {
 	}
 }
 
-// Download returns a pretty-printed HAR document when download is allowed.
-// File mode: live recorder snapshot. Runtime Stopped: retained immutable
+// PrepareDownload selects and pins one document source for a download. The
+// returned export remains stable across a concurrent Start or further capture
+// writes. File mode: live recorder snapshot. Runtime Stopped: retained immutable
 // snapshot. Runtime Idle: ErrNotAvailable. Runtime Recording/Stopping:
 // ErrNotReady.
-func (c *Controller) Download() ([]byte, error) {
+func (c *Controller) PrepareDownload() (*DownloadExport, error) {
 	if c == nil {
 		return nil, ErrNotAvailable
 	}
@@ -365,13 +366,24 @@ func (c *Controller) Download() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Encode after releasing c.mu so a large export cannot block acquisition or
-	// release. A selected runtime snapshot remains valid across a concurrent
-	// Start because Start only drops the controller's reference.
+	// Select under c.mu, then snapshot the live recorder under its own mutex.
+	// Encoding and writes happen after both locks are released. A selected
+	// runtime snapshot stays valid across Start because Start only drops the
+	// controller's reference.
 	if snapshot != nil {
-		return snapshot.marshal()
+		return &DownloadExport{log: snapshot}, nil
 	}
-	return rec.MarshalHAR()
+	return &DownloadExport{log: rec.snapshotHAR()}, nil
+}
+
+// Download returns a pretty-printed HAR document when download is allowed.
+// Selection and availability errors match PrepareDownload.
+func (c *Controller) Download() ([]byte, error) {
+	export, err := c.PrepareDownload()
+	if err != nil {
+		return nil, err
+	}
+	return export.marshal()
 }
 
 // selectDownloadLocked chooses the document source while c.mu is held. At most
