@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,13 +23,15 @@ const MaxBody = 1 << 20 // 1 MiB
 
 // Recorder accumulates HAR pages and entries under a mutex. A nil *Recorder is
 // treated as disabled by callers; methods on a live recorder are safe for
-// concurrent use.
+// concurrent use. Freeze-and-detach makes the recorder immutable and moves its
+// document to an untracked snapshot.
 type Recorder struct {
 	mu      sync.Mutex
 	version string
 	pages   []harPage
 	pageIDs map[string]struct{}
 	entries []harEntry
+	frozen  atomic.Bool
 }
 
 // New returns an empty recorder. creatorVersion is written into log.creator.
@@ -42,14 +45,40 @@ func New(creatorVersion string) *Recorder {
 	}
 }
 
+// freezeAndDetach permanently rejects new pages and entries and transfers the
+// current document to an immutable snapshot. It returns nil for a nil or already
+// frozen recorder. Slice ownership moves without a body copy; the recorder
+// clears its references so a lease pin cannot retain captured data. An append
+// already holding the mutex may finish before cutover, but none may mutate after.
+func (r *Recorder) freezeAndDetach() *harLog {
+	if r == nil || r.frozen.Load() {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.frozen.Load() {
+		return nil
+	}
+	r.frozen.Store(true)
+	log := newHarLog(r.version, r.pages, r.entries)
+	r.pages = nil
+	r.entries = nil
+	r.pageIDs = nil
+	return &log
+}
+
 // EnsurePage registers a page with the given id if one is not already present.
 // pageID is typically "page_<RequestID>" so ingress and upstream legs share it.
+// A frozen recorder rejects late pages.
 func (r *Recorder) EnsurePage(pageID, title string, startedAt time.Time) {
-	if r == nil || pageID == "" {
+	if r == nil || pageID == "" || r.frozen.Load() {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.frozen.Load() {
+		return
+	}
 	if _, ok := r.pageIDs[pageID]; ok {
 		return
 	}
@@ -97,9 +126,11 @@ type RecordInput struct {
 }
 
 // Record appends one HAR entry. Bodies over MaxBody are truncated in place and
-// annotated. No-op on a nil receiver or empty PageID.
+// annotated. No-op on a nil receiver, empty PageID, or frozen recorder. The
+// frozen check is repeated under the mutex because entry construction happens
+// outside it and may race with a concurrent freeze-and-detach.
 func (r *Recorder) Record(in RecordInput) {
-	if r == nil || in.PageID == "" {
+	if r == nil || in.PageID == "" || r.frozen.Load() {
 		return
 	}
 	waitMS := float64(in.Duration) / float64(time.Millisecond)
@@ -194,6 +225,9 @@ func (r *Recorder) Record(in RecordInput) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.frozen.Load() {
+		return
+	}
 	r.entries = append(r.entries, entry)
 	if len(r.entries) > MaxEntries {
 		r.entries = r.entries[1:]
@@ -213,33 +247,16 @@ func (r *Recorder) Stats() (pages, entries int) {
 // MarshalHAR returns a pretty-printed HAR 1.2 document.
 func (r *Recorder) MarshalHAR() ([]byte, error) {
 	if r == nil {
-		return json.MarshalIndent(harDoc{Log: harLog{
-			Version: "1.2",
-			Creator: harCreator{Name: "airouter", Version: "dev"},
-			Pages:   []harPage{},
-			Entries: []harEntry{},
-		}}, "", "  ")
+		return newHarLog("dev", nil, nil).marshal()
 	}
 	r.mu.Lock()
 	pages := append([]harPage(nil), r.pages...)
 	entries := append([]harEntry(nil), r.entries...)
 	version := r.version
 	r.mu.Unlock()
-	if pages == nil {
-		pages = []harPage{}
-	}
-	if entries == nil {
-		entries = []harEntry{}
-	}
 	// Records are immutable after append, so the shallow slice snapshots remain
 	// stable while JSON encoding proceeds without blocking capture writes.
-	doc := harDoc{Log: harLog{
-		Version: "1.2",
-		Creator: harCreator{Name: "airouter", Version: version},
-		Pages:   pages,
-		Entries: entries,
-	}}
-	return json.MarshalIndent(doc, "", "  ")
+	return newHarLog(version, pages, entries).marshal()
 }
 
 // WriteFile writes the current HAR document to path via a temp file + rename.
@@ -341,10 +358,33 @@ func itoa(n int) string {
 
 // HAR 1.2 wire types. Field names match the spec / Chrome DevTools import.
 
+// newHarLog builds the HAR log envelope. It normalizes absent slices to empty
+// JSON arrays; all document producers share this shape and indentation.
+func newHarLog(version string, pages []harPage, entries []harEntry) harLog {
+	if pages == nil {
+		pages = []harPage{}
+	}
+	if entries == nil {
+		entries = []harEntry{}
+	}
+	return harLog{
+		Version: "1.2",
+		Creator: harCreator{Name: "airouter", Version: version},
+		Pages:   pages,
+		Entries: entries,
+	}
+}
+
+func (l harLog) marshal() ([]byte, error) {
+	return json.MarshalIndent(harDoc{Log: l}, "", "  ")
+}
+
 type harDoc struct {
 	Log harLog `json:"log"`
 }
 
+// harLog is both the HAR wire log and the immutable snapshot detached from a
+// stopped recorder. No code mutates a snapshot after detachment.
 type harLog struct {
 	Version string     `json:"version"`
 	Creator harCreator `json:"creator"`

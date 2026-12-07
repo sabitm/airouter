@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"airouter/internal/crypto"
 	"airouter/internal/domain"
@@ -1029,6 +1031,101 @@ func TestRuntimeHARLifecycle(t *testing.T) {
 	if !json.Valid(data) {
 		t.Fatalf("download not JSON")
 	}
+}
+
+func TestRuntimeHARStopCutoffKeepsProxyRunning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := harlog.NewController(false, "test", nil)
+		logger := observability.NewLogger(0, io.Discard)
+
+		prior := requestMiddleware(logger, ctrl, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		if err := ctrl.Start(); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"m":1}`))
+		req.Header.Set("Content-Type", "application/json")
+		prior.ServeHTTP(rr, req)
+		if st := ctrl.Status(); st.Entries != 1 || st.Pages != 1 {
+			t.Fatalf("prior status = %+v", st)
+		}
+
+		releaseGate := make(chan struct{})
+		entered := make(chan struct{})
+		ctxErr := make(chan error, 1)
+		lateHandler := requestMiddleware(logger, ctrl, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			<-releaseGate
+			ctxErr <- r.Context().Err()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("late-ok"))
+		}))
+		lateDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			lrr := httptest.NewRecorder()
+			lreq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{}`))
+			lreq.Header.Set("Content-Type", "application/json")
+			lateHandler.ServeHTTP(lrr, lreq)
+			lateDone <- lrr
+		}()
+		<-entered
+		if err := ctrl.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if st := ctrl.Status(); st.State != harlog.StateStopping || st.InFlight != 1 {
+			t.Fatalf("stopping status = %+v", st)
+		}
+
+		time.Sleep(5*time.Second + time.Millisecond)
+		synctest.Wait()
+		st := ctrl.Status()
+		if st.State != harlog.StateStopped || st.InFlight != 0 || st.InFlightAtCutoff != 1 {
+			t.Fatalf("cutoff status = %+v", st)
+		}
+		if st.Pages != 2 || st.Entries != 1 {
+			t.Fatalf("cutoff stats = %+v", st)
+		}
+
+		srv := &Server{har: ctrl, logger: logger}
+		before := httptest.NewRecorder()
+		srv.handleHAR(before, httptest.NewRequest(http.MethodGet, "/debug/har", nil))
+		if before.Code != http.StatusOK {
+			t.Fatalf("HAR before status = %d body=%s", before.Code, before.Body.String())
+		}
+		if !json.Valid(before.Body.Bytes()) || !bytes.Contains(before.Body.Bytes(), []byte("/v1/chat/completions")) {
+			t.Fatalf("HAR before missing prior entry: %s", before.Body.String())
+		}
+		first := append([]byte(nil), before.Body.Bytes()...)
+
+		close(releaseGate)
+		lateRR := <-lateDone
+		if err := <-ctxErr; err != nil {
+			t.Fatalf("late request context canceled: %v", err)
+		}
+		if lateRR.Code != http.StatusOK || lateRR.Body.String() != "late-ok" {
+			t.Fatalf("late response status=%d body=%q", lateRR.Code, lateRR.Body.String())
+		}
+
+		st = ctrl.Status()
+		if st.State != harlog.StateStopped || st.InFlight != 0 || st.InFlightAtCutoff != 1 {
+			t.Fatalf("post-completion status = %+v", st)
+		}
+		if st.Pages != 2 || st.Entries != 1 {
+			t.Fatalf("late completion changed stats = %+v", st)
+		}
+		after := httptest.NewRecorder()
+		srv.handleHAR(after, httptest.NewRequest(http.MethodGet, "/debug/har", nil))
+		if after.Code != http.StatusOK {
+			t.Fatalf("HAR after status = %d body=%s", after.Code, after.Body.String())
+		}
+		if !bytes.Equal(first, after.Body.Bytes()) {
+			t.Fatalf("HAR changed after late completion")
+		}
+	})
 }
 
 func TestFileModeHARDownload(t *testing.T) {

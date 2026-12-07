@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"airouter/internal/crypto"
 	"airouter/internal/harlog"
@@ -89,6 +91,9 @@ func TestHARPanelRuntimeStates(t *testing.T) {
 	if !strings.Contains(body, "Stopped") || !strings.Contains(body, "Download HAR") {
 		t.Fatalf("stopped panel: %s", body)
 	}
+	if strings.Contains(body, "in flight at cutoff") || strings.Contains(body, "may be incomplete") {
+		t.Fatalf("clean stop warned: %s", body)
+	}
 	if !strings.Contains(body, "Start new recording") {
 		t.Fatalf("missing start new: %s", body)
 	}
@@ -135,4 +140,62 @@ func TestHARPanelFileMode(t *testing.T) {
 	if !strings.Contains(string(out), "disabled") && !strings.Contains(string(out), "-har-file") {
 		t.Fatalf("error body = %s", out)
 	}
+}
+
+func TestHARPanelStopCutoffWarning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newWebTestStore(t)
+		ctrl := harlog.NewController(false, "t", discardLogger())
+		h := NewHandler(st, nil, ctrl)
+		if err := ctrl.Start(); err != nil {
+			t.Fatal(err)
+		}
+		lease := ctrl.Acquire()
+		if lease == nil {
+			t.Fatal("missing lease")
+		}
+		if err := ctrl.Stop(); err != nil {
+			t.Fatal(err)
+		}
+
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/dashboard/har/status", nil)
+		h.harStatus(rr, req)
+		body := rr.Body.String()
+		if !strings.Contains(body, "Stopping") || !strings.Contains(body, "up to 5 seconds") {
+			t.Fatalf("stopping panel: %s", body)
+		}
+
+		time.Sleep(5*time.Second + time.Millisecond)
+		synctest.Wait()
+		rr = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, "/dashboard/har/status", nil)
+		h.harStatus(rr, req)
+		body = rr.Body.String()
+		if !strings.Contains(body, "Stopped") || !strings.Contains(body, "Download HAR") {
+			t.Fatalf("cutoff panel: %s", body)
+		}
+		if !strings.Contains(body, "Warning: 1 request was still in flight at cutoff") || !strings.Contains(body, "may be incomplete") {
+			t.Fatalf("missing cutoff warning: %s", body)
+		}
+
+		// A fresh clean stop keeps the download link and has no cutoff warning.
+		if err := ctrl.Start(); err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+		if err := ctrl.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		rr = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, "/dashboard/har/status", nil)
+		h.harStatus(rr, req)
+		body = rr.Body.String()
+		if !strings.Contains(body, "Stopped") || !strings.Contains(body, "Download HAR") {
+			t.Fatalf("clean stopped panel: %s", body)
+		}
+		if strings.Contains(body, "in flight at cutoff") || strings.Contains(body, "may be incomplete") {
+			t.Fatalf("clean stop warned: %s", body)
+		}
+	})
 }

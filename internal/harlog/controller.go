@@ -64,6 +64,11 @@ var (
 	ErrNotReady = errors.New("har: not ready")
 )
 
+// stopGrace is how long Stop waits for already-acquired leases before detaching
+// the current recording. The grace period is fixed; runtime capture does not
+// expose tuning for it.
+const stopGrace = 5 * time.Second
+
 // Status is a snapshot of controller state for the dashboard and tests.
 type Status struct {
 	Mode      Mode
@@ -73,22 +78,30 @@ type Status struct {
 	Pages     int
 	Entries   int
 	InFlight  int
+	// InFlightAtCutoff is the number of leases still active when the stop grace
+	// period expired. It is non-zero only for a forcibly stopped session and is
+	// a count of requests, not a count of possibly missing HAR entries.
+	InFlightAtCutoff int
 }
 
-// Controller owns process-wide HAR capture mode and the active/retained session.
-// A request must Acquire once at ingress and pin the returned recorder for both
-// legs; Release runs exactly once after the ingress entry is written.
+// Controller owns process-wide HAR capture mode and the active recorder or the
+// immutable stopped snapshot. A request must Acquire once at ingress and pin the
+// returned recorder for both legs; Release runs exactly once after the ingress
+// entry is written.
 type Controller struct {
 	mode    Mode
 	version string
 	logger  *slog.Logger
 
-	mu        sync.Mutex
-	state     State
-	rec       *Recorder
-	inFlight  int
-	startedAt time.Time
-	stoppedAt time.Time
+	mu               sync.Mutex
+	state            State
+	rec              *Recorder
+	snapshot         *harLog
+	inFlight         int
+	inFlightAtCutoff int
+	timer            *time.Timer
+	startedAt        time.Time
+	stoppedAt        time.Time
 }
 
 // NewController builds a process-wide owner. fileMode selects ModeFile (always
@@ -136,7 +149,7 @@ func (c *Controller) FileRecorder() *Recorder {
 }
 
 // Start begins a new runtime recording session, replacing any retained Stopped
-// recorder. Rejected while already Recording/Stopping or in file mode.
+// snapshot. Rejected while already Recording/Stopping or in file mode.
 func (c *Controller) Start() error {
 	if c == nil {
 		return ErrInvalidTransition
@@ -153,8 +166,10 @@ func (c *Controller) Start() error {
 		return ErrInvalidTransition
 	}
 	c.rec = New(c.version)
+	c.snapshot = nil
 	c.state = StateRecording
 	c.inFlight = 0
+	c.inFlightAtCutoff = 0
 	c.startedAt = time.Now()
 	c.stoppedAt = time.Time{}
 	c.logger.Info("har_runtime_started",
@@ -165,8 +180,9 @@ func (c *Controller) Start() error {
 }
 
 // Stop ends acquisition of new requests. Already-acquired leases finish under
-// Stopping; the final Release transitions to Stopped. Rejected when not
-// Recording or in file mode.
+// Stopping; the final Release transitions to Stopped immediately. If leases
+// remain after a fixed grace period, the session is detached and stopped anyway.
+// Rejected when not Recording or in file mode.
 func (c *Controller) Stop() error {
 	if c == nil {
 		return ErrInvalidTransition
@@ -180,27 +196,62 @@ func (c *Controller) Stop() error {
 		return ErrInvalidTransition
 	}
 	c.state = StateStopping
+	c.inFlightAtCutoff = 0
 	c.logger.Info("har_runtime_stopping",
 		"event", "har_runtime_stopping",
 		"in_flight", c.inFlight,
 	)
 	if c.inFlight == 0 {
 		c.finishLocked()
+		return nil
 	}
+	rec := c.rec
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.timer = time.AfterFunc(stopGrace, func() { c.stopGraceExpired(rec) })
 	return nil
 }
 
+// stopGraceExpired detaches the session that was stopping when the timer was
+// armed. The recorder identity and state guards make a stale callback harmless
+// after a normal drain or a later Start.
+func (c *Controller) stopGraceExpired(rec *Recorder) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mode != ModeRuntime || c.state != StateStopping || c.rec != rec {
+		return
+	}
+	c.timer = nil
+	c.inFlightAtCutoff = c.inFlight
+	c.inFlight = 0
+	c.finishLocked()
+}
+
+// finishLocked finalizes the runtime session. It transfers the active recorder
+// document into an immutable snapshot and drops the recorder pointer, so late
+// leases and TraceInfo pins cannot retain captured bodies. c.mu is held.
 func (c *Controller) finishLocked() {
 	c.state = StateStopped
 	c.stoppedAt = time.Now()
-	pages, entries := 0, 0
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
 	if c.rec != nil {
-		pages, entries = c.rec.Stats()
+		c.snapshot = c.rec.freezeAndDetach()
+		c.rec = nil
+	}
+	pages, entries := 0, 0
+	if c.snapshot != nil {
+		pages = len(c.snapshot.Pages)
+		entries = len(c.snapshot.Entries)
 	}
 	c.logger.Info("har_runtime_stopped",
 		"event", "har_runtime_stopped",
 		"pages", pages,
 		"entries", entries,
+		"in_flight_at_cutoff", c.inFlightAtCutoff,
 		"started_at", c.startedAt.UTC().Format(time.RFC3339),
 		"stopped_at", c.stoppedAt.UTC().Format(time.RFC3339),
 	)
@@ -214,14 +265,18 @@ func (c *Controller) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	st := Status{
-		Mode:      c.mode,
-		State:     c.state,
-		StartedAt: c.startedAt,
-		StoppedAt: c.stoppedAt,
-		InFlight:  c.inFlight,
+		Mode:             c.mode,
+		State:            c.state,
+		StartedAt:        c.startedAt,
+		StoppedAt:        c.stoppedAt,
+		InFlight:         c.inFlight,
+		InFlightAtCutoff: c.inFlightAtCutoff,
 	}
 	if c.rec != nil {
 		st.Pages, st.Entries = c.rec.Stats()
+	} else if c.snapshot != nil {
+		st.Pages = len(c.snapshot.Pages)
+		st.Entries = len(c.snapshot.Entries)
 	}
 	return st
 }
@@ -265,7 +320,8 @@ func (l *Lease) Recorder() *Recorder {
 }
 
 // Release decrements in-flight exactly once. The final release under Stopping
-// transitions the controller to Stopped.
+// transitions the controller to Stopped. Releases from an older session are
+// no-ops and cannot change a newer recording's counters or state.
 func (l *Lease) Release() {
 	if l == nil || l.ctrl == nil {
 		return
@@ -273,12 +329,20 @@ func (l *Lease) Release() {
 	if !l.released.CompareAndSwap(false, true) {
 		return
 	}
-	l.ctrl.releaseOne()
+	l.ctrl.releaseOne(l.rec)
 }
 
-func (c *Controller) releaseOne() {
+func (c *Controller) releaseOne(rec *Recorder) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.rec != rec {
+		return
+	}
+	switch c.state {
+	case StateRecording, StateStopping:
+	default:
+		return
+	}
 	if c.inFlight > 0 {
 		c.inFlight--
 	}
@@ -288,41 +352,49 @@ func (c *Controller) releaseOne() {
 }
 
 // Download returns a pretty-printed HAR document when download is allowed.
-// File mode: live snapshot. Runtime Stopped: retained session. Runtime Idle:
-// ErrNotAvailable. Runtime Recording/Stopping: ErrNotReady.
+// File mode: live recorder snapshot. Runtime Stopped: retained immutable
+// snapshot. Runtime Idle: ErrNotAvailable. Runtime Recording/Stopping:
+// ErrNotReady.
 func (c *Controller) Download() ([]byte, error) {
 	if c == nil {
 		return nil, ErrNotAvailable
 	}
 	c.mu.Lock()
-	var rec *Recorder
+	rec, snapshot, err := c.selectDownloadLocked()
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	// Encode after releasing c.mu so a large export cannot block acquisition or
+	// release. A selected runtime snapshot remains valid across a concurrent
+	// Start because Start only drops the controller's reference.
+	if snapshot != nil {
+		return snapshot.marshal()
+	}
+	return rec.MarshalHAR()
+}
+
+// selectDownloadLocked chooses the document source while c.mu is held. At most
+// one result is non-nil. Runtime selection pins the immutable snapshot so a
+// later Start cannot invalidate an export already in progress.
+func (c *Controller) selectDownloadLocked() (*Recorder, *harLog, error) {
 	switch c.mode {
 	case ModeFile:
-		rec = c.rec
-		if rec == nil {
-			c.mu.Unlock()
-			return nil, ErrNotAvailable
+		if c.rec == nil {
+			return nil, nil, ErrNotAvailable
 		}
+		return c.rec, nil, nil
 	default:
 		switch c.state {
 		case StateStopped:
-			rec = c.rec
-			if rec == nil {
-				c.mu.Unlock()
-				return nil, ErrNotAvailable
+			if c.snapshot == nil {
+				return nil, nil, ErrNotAvailable
 			}
+			return nil, c.snapshot, nil
 		case StateIdle:
-			c.mu.Unlock()
-			return nil, ErrNotAvailable
+			return nil, nil, ErrNotAvailable
 		default:
-			c.mu.Unlock()
-			return nil, ErrNotReady
+			return nil, nil, ErrNotReady
 		}
 	}
-	c.mu.Unlock()
-
-	// The selected recorder is immutable in runtime Stopped state and permanent
-	// in file mode. Marshal without c.mu so a large live export cannot block
-	// request acquisition or release.
-	return rec.MarshalHAR()
 }

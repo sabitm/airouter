@@ -1,11 +1,13 @@
 package harlog
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -293,5 +295,138 @@ func TestEnsurePageIdempotent(t *testing.T) {
 	}
 	if len(doc.Log.Pages) != 1 {
 		t.Fatalf("pages = %d, want 1", len(doc.Log.Pages))
+	}
+}
+
+func TestRecorderFreezeDetachRejectsLateWrites(t *testing.T) {
+	r := New("v")
+	r.EnsurePage("page_keep", "before", time.Now())
+	r.Record(RecordInput{
+		PageID: "page_keep", Method: "GET", URL: "http://before", Status: 200, StartedAt: time.Now(),
+	})
+	before, err := r.MarshalHAR()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := r.freezeAndDetach()
+	if snapshot == nil {
+		t.Fatal("freezeAndDetach returned nil for live recorder")
+	}
+	if again := r.freezeAndDetach(); again != nil {
+		t.Fatal("second freezeAndDetach returned a snapshot")
+	}
+	if len(r.pages) != 0 || len(r.entries) != 0 || len(r.pageIDs) != 0 {
+		t.Fatalf("detached recorder retains document: pages=%d entries=%d pageIDs=%d",
+			len(r.pages), len(r.entries), len(r.pageIDs))
+	}
+	after, err := snapshot.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("snapshot changed document\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+
+	r.EnsurePage("page_late", "after", time.Now())
+	r.Record(RecordInput{
+		PageID: "page_late", Method: "GET", URL: "http://late", Status: 200, StartedAt: time.Now(),
+	})
+	r.Record(RecordInput{
+		PageID: "page_keep", Method: "GET", URL: "http://late-on-existing", Status: 200, StartedAt: time.Now(),
+	})
+	if pages, entries := r.Stats(); pages != 0 || entries != 0 {
+		t.Fatalf("late writes changed detached recorder stats pages=%d entries=%d", pages, entries)
+	}
+	late, err := snapshot.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, late) {
+		t.Fatal("late writes changed the detached snapshot")
+	}
+	if len(snapshot.Pages) != 1 || snapshot.Pages[0].ID != "page_keep" {
+		t.Fatalf("snapshot pages = %+v", snapshot.Pages)
+	}
+	if len(snapshot.Entries) != 1 || snapshot.Entries[0].Request.URL != "http://before" {
+		t.Fatalf("snapshot entries = %+v", snapshot.Entries)
+	}
+}
+
+func TestRecorderFreezeDetachEmptyFormat(t *testing.T) {
+	r := New("empty-ver")
+	want, err := r.MarshalHAR()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := r.freezeAndDetach()
+	if snapshot == nil {
+		t.Fatal("freezeAndDetach returned nil for empty recorder")
+	}
+	got, err := snapshot.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(want, got) {
+		t.Fatalf("empty snapshot changed document\nwant:\n%s\ngot:\n%s", want, got)
+	}
+	if !bytes.Contains(got, []byte(`"pages": []`)) || !bytes.Contains(got, []byte(`"entries": []`)) {
+		t.Fatalf("empty snapshot does not preserve empty arrays:\n%s", got)
+	}
+	if snapshot.Creator.Name != "airouter" || snapshot.Creator.Version != "empty-ver" {
+		t.Fatalf("snapshot creator = %+v", snapshot.Creator)
+	}
+	var nilRecorder *Recorder
+	if nilRecorder.freezeAndDetach() != nil {
+		t.Fatal("nil recorder returned a snapshot")
+	}
+}
+
+func TestRecorderFreezeConcurrentRecord(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		r := New("v")
+		r.EnsurePage("page_a", "t", time.Now())
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		const n = 8
+		wg.Add(n)
+		for j := 0; j < n; j++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				r.Record(RecordInput{
+					PageID:    "page_a",
+					Method:    "POST",
+					URL:       "http://concurrent",
+					ReqBody:   make([]byte, 64<<10),
+					Status:    200,
+					StartedAt: time.Now(),
+				})
+			}()
+		}
+		close(start)
+		snapshot := r.freezeAndDetach()
+		wg.Wait()
+		if snapshot == nil {
+			t.Fatal("freezeAndDetach returned nil")
+		}
+
+		if pages, entries := r.Stats(); pages != 0 || entries != 0 {
+			t.Fatalf("detached recorder stats pages=%d entries=%d", pages, entries)
+		}
+		if len(snapshot.Pages) != 1 || len(snapshot.Entries) > n {
+			t.Fatalf("snapshot pages=%d entries=%d", len(snapshot.Pages), len(snapshot.Entries))
+		}
+		before := len(snapshot.Entries)
+		r.EnsurePage("page_late", "late", time.Now())
+		r.Record(RecordInput{
+			PageID: "page_late", Method: "GET", URL: "http://late", Status: 200, StartedAt: time.Now(),
+		})
+		if pages, entries := r.Stats(); pages != 0 || entries != 0 {
+			t.Fatalf("late mutation stats pages=%d entries=%d", pages, entries)
+		}
+		if len(snapshot.Entries) != before {
+			t.Fatalf("late mutation changed snapshot entries %d -> %d", before, len(snapshot.Entries))
+		}
 	}
 }

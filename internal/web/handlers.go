@@ -1445,12 +1445,19 @@ func (h *Handler) harView(errMsg string) HARView {
 	case st.State == harlog.StateStopping:
 		v.StateLabel = "Stopping"
 		v.Poll = true
-		v.Detail = "New requests are excluded. Waiting for in-flight requests to finish before download is available."
+		v.Detail = "New requests are excluded. In-flight requests have up to 5 seconds to finish before the recording is frozen for download."
 	case st.State == harlog.StateStopped:
 		v.StateLabel = "Stopped"
 		v.CanStart = true
 		v.CanDownload = true
 		v.Detail = "Recording retained in memory. Download the HAR, or start a new recording to replace it."
+		if n := st.InFlightAtCutoff; n > 0 {
+			subject := "requests were"
+			if n == 1 {
+				subject = "request was"
+			}
+			v.Detail = fmt.Sprintf("Warning: %d %s still in flight at cutoff; the HAR may be incomplete. %s", n, subject, v.Detail)
+		}
 	}
 	return v
 }
